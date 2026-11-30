@@ -15,17 +15,13 @@ import {
   QrCode,
   X,
   Truck,
-  MapPin,
   CheckCircle2,
   AlertCircle,
   Plus,
-  Check,
   CheckSquare,
   Square,
   Layers,
   ArrowRight,
-  Warehouse,
-  Sparkles,
   LogOut,
   Loader2
 } from 'lucide-react';
@@ -91,15 +87,16 @@ export const SuratJalanReceiveModal: React.FC<SuratJalanReceiveModalProps> = ({
   const [selectedWarehouseId, setSelectedWarehouseId] = useState<string>(
     masterWarehouses[0]?.id || ''
   );
-  const [binSideTab, setBinSideTab] = useState<'ALL' | 'LEFT' | 'RIGHT'>('ALL');
-  const [binSearch, setBinSearch] = useState<string>('');
   const [customBinInput, setCustomBinInput] = useState<string>('');
 
   // Daftar Bin tujuan yang dipilih (bisa > 1 Bin)
   const [selectedTargetBins, setSelectedTargetBins] = useState<string[]>([]);
+  const [activeTargetBin, setActiveTargetBin] = useState<string>('');
+  const [allocationMode, setAllocationMode] = useState<'per_bin' | 'per_pallet'>('per_bin');
+  const [palletSearchTerm, setPalletSearchTerm] = useState<string>('');
   // Peta alokasi pallet.id -> targetBin
   const [binByPalletId, setBinByPalletId] = useState<Record<string, string>>({});
-  // Checkbox seleksi pallet untuk aksi massal
+  // Checkbox seleksi pallet untuk aksi massal pada mode tabel
   const [checkedPalletIds, setCheckedPalletIds] = useState<Set<string>>(new Set());
 
   const [isSaving, setIsSaving] = useState(false);
@@ -126,7 +123,6 @@ export const SuratJalanReceiveModal: React.FC<SuratJalanReceiveModalProps> = ({
     setErrorMsg(null);
     setSuccessInfo(null);
     setCustomBinInput('');
-    setBinSearch('');
 
     // Auto-select matching warehouse for rack picker if applicable
     const matchingWh = masterWarehouses.find(
@@ -157,6 +153,9 @@ export const SuratJalanReceiveModal: React.FC<SuratJalanReceiveModalProps> = ({
     });
     setBinByPalletId(initialMap);
     setSelectedTargetBins(preBins);
+    setActiveTargetBin(preBins[0] || '');
+    setAllocationMode('per_bin');
+    setPalletSearchTerm('');
     setCheckedPalletIds(new Set(sjPallets.map((p) => p.id)));
   }, [isOpen, suratJalan?.id]);
 
@@ -172,18 +171,6 @@ export const SuratJalanReceiveModal: React.FC<SuratJalanReceiveModalProps> = ({
     () => getWarehouseRackSlots(activePickerWarehouse),
     [activePickerWarehouse]
   );
-
-  const filteredRackBins = useMemo(() => {
-    const list =
-      binSideTab === 'LEFT'
-        ? rackCfg.slotsA
-        : binSideTab === 'RIGHT'
-        ? rackCfg.slotsB
-        : rackCfg.allSlots;
-    const q = binSearch.trim().toUpperCase();
-    if (!q) return list;
-    return list.filter((b) => b.toUpperCase().includes(q));
-  }, [rackCfg, binSideTab, binSearch]);
 
   // Occupancy map per bin (for capacity display & auto-distribute)
   const binCapacityInfoMap = useMemo(() => {
@@ -227,9 +214,27 @@ export const SuratJalanReceiveModal: React.FC<SuratJalanReceiveModalProps> = ({
   const toggleTargetBin = (binCode: string) => {
     const clean = binCode.trim().toUpperCase();
     if (!clean) return;
-    setSelectedTargetBins((prev) =>
-      prev.includes(clean) ? prev.filter((b) => b !== clean) : [...prev, clean]
-    );
+    setSelectedTargetBins((prev) => {
+      const exists = prev.includes(clean);
+      const next = exists ? prev.filter((b) => b !== clean) : [...prev, clean];
+      if (!exists) {
+        setActiveTargetBin(clean);
+      } else if (activeTargetBin === clean) {
+        setActiveTargetBin(next[0] || '');
+      }
+      if (exists) {
+        setBinByPalletId((prevMap) => {
+          const nextMap = { ...prevMap };
+          Object.keys(nextMap).forEach((pid) => {
+            if ((nextMap[pid] || '').trim().toUpperCase() === clean) {
+              delete nextMap[pid];
+            }
+          });
+          return nextMap;
+        });
+      }
+      return next;
+    });
     setErrorMsg(null);
   };
 
@@ -248,7 +253,72 @@ export const SuratJalanReceiveModal: React.FC<SuratJalanReceiveModalProps> = ({
       });
       return next;
     });
+    setActiveTargetBin(tokens[0]);
     setCustomBinInput('');
+    setErrorMsg(null);
+  };
+
+  const handleTogglePalletForActiveBin = (palletId: string) => {
+    if (!activeTargetBin) return;
+    setBinByPalletId((prev) => {
+      const next = { ...prev };
+      const current = (next[palletId] || '').trim().toUpperCase();
+      if (current === activeTargetBin) {
+        delete next[palletId];
+      } else {
+        next[palletId] = activeTargetBin;
+      }
+      return next;
+    });
+    setErrorMsg(null);
+  };
+
+  const handleCheckUnassignedIntoActiveBin = (limitToRemainingCap = false) => {
+    if (!activeTargetBin) return;
+    const unassigned = sjPallets.filter((p) => !(binByPalletId[p.id] || '').trim());
+    if (unassigned.length === 0) return;
+
+    let toAssign = unassigned;
+    if (limitToRemainingCap) {
+      const capInfo = binCapacityInfoMap.get(activeTargetBin);
+      const alreadyCheckedHere = sjPallets.filter(
+        (p) => (binByPalletId[p.id] || '').trim().toUpperCase() === activeTargetBin
+      ).length;
+      const rem = capInfo ? Math.max(0, capInfo.remaining - alreadyCheckedHere) : unassigned.length;
+      if (rem > 0) {
+        toAssign = unassigned.slice(0, rem);
+      }
+    }
+
+    setBinByPalletId((prev) => {
+      const next = { ...prev };
+      toAssign.forEach((p) => {
+        next[p.id] = activeTargetBin;
+      });
+      return next;
+    });
+    setErrorMsg(null);
+  };
+
+  const handleClearActiveBin = () => {
+    if (!activeTargetBin) return;
+    setBinByPalletId((prev) => {
+      const next = { ...prev };
+      Object.keys(next).forEach((pid) => {
+        if ((next[pid] || '').trim().toUpperCase() === activeTargetBin) {
+          delete next[pid];
+        }
+      });
+      return next;
+    });
+    setErrorMsg(null);
+  };
+
+  const addAndActivateTargetBin = (binCode: string) => {
+    const clean = binCode.trim().toUpperCase();
+    if (!clean) return;
+    setSelectedTargetBins((prev) => (prev.includes(clean) ? prev : [...prev, clean]));
+    setActiveTargetBin(clean);
     setErrorMsg(null);
   };
 
@@ -267,88 +337,6 @@ export const SuratJalanReceiveModal: React.FC<SuratJalanReceiveModalProps> = ({
     } else {
       setCheckedPalletIds(new Set(sjPallets.map((p) => p.id)));
     }
-  };
-
-  // Assign all checked pallets (or all pallets if none checked) to ONE specific bin
-  const handleAssignCheckedToSingleBin = (binCode: string) => {
-    const clean = binCode.trim().toUpperCase();
-    if (!clean) return;
-    const targets =
-      checkedPalletIds.size > 0
-        ? sjPallets.filter((p) => checkedPalletIds.has(p.id))
-        : sjPallets;
-
-    if (targets.length === 0) return;
-    setBinByPalletId((prev) => {
-      const next = { ...prev };
-      targets.forEach((p) => {
-        next[p.id] = clean;
-      });
-      return next;
-    });
-    if (!selectedTargetBins.includes(clean)) {
-      setSelectedTargetBins((prev) => [...prev, clean]);
-    }
-    setErrorMsg(null);
-  };
-
-  // Distribute pallets across ALL selectedTargetBins (respecting remaining capacity when known, otherwise round-robin / balanced)
-  const handleAutoDistributeAcrossSelectedBins = () => {
-    if (selectedTargetBins.length === 0) {
-      setErrorMsg('Pilih atau tambahkan minimal 1 nomor Bin tujuan terlebih dahulu.');
-      return;
-    }
-
-    const targets =
-      checkedPalletIds.size > 0
-        ? sjPallets.filter((p) => checkedPalletIds.has(p.id))
-        : sjPallets;
-    if (targets.length === 0) return;
-
-    const bins = [...selectedTargetBins];
-    const nextMap = { ...binByPalletId };
-
-    // Track remaining capacity per selected bin (use actual remaining if known in rack, otherwise even split)
-    const allHaveKnownRackCap = bins.every((b) => binCapacityInfoMap.has(b));
-
-    if (allHaveKnownRackCap) {
-      const remMap = new Map<string, number>();
-      bins.forEach((b) => {
-        const info = binCapacityInfoMap.get(b);
-        remMap.set(b, info ? info.remaining : 8);
-      });
-
-      let binIdx = 0;
-      targets.forEach((p) => {
-        // Find next bin with remaining > 0
-        let chosen: string | null = null;
-        for (let attempt = 0; attempt < bins.length; attempt++) {
-          const candidate = bins[(binIdx + attempt) % bins.length];
-          if ((remMap.get(candidate) || 0) > 0) {
-            chosen = candidate;
-            remMap.set(candidate, (remMap.get(candidate) || 1) - 1);
-            binIdx = (binIdx + attempt) % bins.length;
-            break;
-          }
-        }
-        // If all full, distribute round-robin
-        if (!chosen) {
-          chosen = bins[binIdx % bins.length];
-          binIdx += 1;
-        }
-        nextMap[p.id] = chosen;
-      });
-    } else {
-      // Custom / mixed bins (e.g. Gd Mergonoto Land): fill evenly across chosen bins sequentially
-      const perBin = Math.ceil(targets.length / bins.length);
-      targets.forEach((p, idx) => {
-        const binIndex = Math.min(bins.length - 1, Math.floor(idx / perBin));
-        nextMap[p.id] = bins[binIndex];
-      });
-    }
-
-    setBinByPalletId(nextMap);
-    setErrorMsg(null);
   };
 
   const handleRowBinChange = (palletId: string, val: string) => {
@@ -539,7 +527,16 @@ export const SuratJalanReceiveModal: React.FC<SuratJalanReceiveModalProps> = ({
                   <button
                     key={whName}
                     type="button"
-                    onClick={() => setTargetWarehouse(whName)}
+                    onClick={() => {
+                      setTargetWarehouse(whName);
+                      const matchingWh = masterWarehouses.find(
+                        (w) =>
+                          mapGroupToCanonicalWarehouse(w.locationGroup).toLowerCase() ===
+                            whName.toLowerCase() ||
+                          whName.toLowerCase().includes(w.namaGudang.toLowerCase())
+                      );
+                      if (matchingWh) setSelectedWarehouseId(matchingWh.id);
+                    }}
                     className={`px-2 py-0.5 rounded text-[10px] font-bold border cursor-pointer transition-colors ${
                       targetWarehouse.toLowerCase() === whName.toLowerCase()
                         ? 'bg-blue-600 text-white border-blue-600'
@@ -600,371 +597,523 @@ export const SuratJalanReceiveModal: React.FC<SuratJalanReceiveModalProps> = ({
             </div>
           )}
 
-          {/* MULTI-BIN SELECTOR SECTION */}
-          <div className="border border-slate-200 dark:border-slate-800 rounded-xl p-4 space-y-3.5 bg-white dark:bg-slate-900">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div>
-                <h3 className="text-sm font-extrabold text-slate-900 dark:text-white flex items-center gap-2">
-                  <MapPin className="w-4 h-4 text-blue-600" />
-                  <span>1. Pilih Nomor Bin Tujuan (Bisa Lebih dari 1 Bin)</span>
-                </h3>
-                <p className="text-[11px] text-slate-500 mt-0.5">
-                  Pilih dari denah rak gudang atau ketik nomor Bin manual (misalnya untuk Gd Mergonoto Land: ML-1, ML-2, A1, B2).
-                </p>
-              </div>
-              <span className="px-2.5 py-1 rounded-lg bg-blue-50 dark:bg-blue-950/60 text-blue-700 dark:text-blue-300 border border-blue-200 dark:border-blue-800 text-xs font-bold">
-                {selectedTargetBins.length} Bin Dipilih
-              </span>
-            </div>
-
-            {/* Custom Manual Bin Adder */}
-            <div className="flex flex-col sm:flex-row gap-2">
-              <input
-                type="text"
-                value={customBinInput}
-                onChange={(e) => setCustomBinInput(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter') {
-                    e.preventDefault();
-                    handleAddCustomBins();
-                  }
-                }}
-                placeholder="Ketik nomor Bin manual (bisa banyak sekaligus, pisahkan koma, cth: ML-1, ML-2, ML-3)..."
-                className="flex-1 px-3 py-2 text-xs font-mono bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-blue-500"
-              />
-              <button
-                type="button"
-                onClick={handleAddCustomBins}
-                className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold cursor-pointer shrink-0"
-              >
-                <Plus className="w-4 h-4" />
-                <span>Tambah Bin</span>
-              </button>
-            </div>
-
-            {/* Selected Target Bins Tray + Quick Actions */}
-            {selectedTargetBins.length > 0 && (
-              <div className="p-3 rounded-xl bg-blue-50/70 dark:bg-blue-950/30 border border-blue-200 dark:border-blue-900 space-y-2.5">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <span className="text-[11px] font-bold uppercase text-blue-800 dark:text-blue-300">
-                    Bin Tujuan Terpilih ({selectedTargetBins.length} Bin):
-                  </span>
-                  <div className="flex flex-wrap items-center gap-2">
-                    <button
-                      type="button"
-                      onClick={handleAutoDistributeAcrossSelectedBins}
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-[11px] font-bold shadow-xs cursor-pointer"
-                    >
-                      <Sparkles className="w-3.5 h-3.5" />
-                      <span>
-                        Bagi Otomatis ke {selectedTargetBins.length} Bin
-                        {checkedPalletIds.size > 0 && checkedPalletIds.size < sjPallets.length
-                          ? ` (${checkedPalletIds.size} Pallet Tercentang)`
-                          : ''}
-                      </span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setSelectedTargetBins([])}
-                      className="px-2.5 py-1.5 rounded-lg bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-700 text-[11px] font-semibold text-slate-600 dark:text-slate-300 hover:bg-slate-100 cursor-pointer"
-                    >
-                      Reset Pilihan Bin
-                    </button>
-                  </div>
-                </div>
-
-                <div className="flex flex-wrap gap-1.5">
-                  {selectedTargetBins.map((bin) => {
-                    const allocatedHere = allocationSummary.bins.find((b) => b.bin === bin)?.count || 0;
-                    return (
-                      <div
-                        key={bin}
-                        className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-white dark:bg-slate-900 border border-blue-300 dark:border-blue-700 text-xs font-mono font-bold text-slate-900 dark:text-white shadow-2xs"
-                      >
-                        <button
-                          type="button"
-                          onClick={() => handleAssignCheckedToSingleBin(bin)}
-                          title="Klik untuk memasang Bin ini ke pallet yang tercentang"
-                          className="hover:text-blue-600 cursor-pointer flex items-center gap-1"
-                        >
-                          <span>Bin {bin}</span>
-                          <span className="px-1.5 py-0.2 rounded bg-blue-100 dark:bg-blue-950 text-blue-700 dark:text-blue-300 text-[10px]">
-                            {allocatedHere} plt
-                          </span>
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => toggleTargetBin(bin)}
-                          className="text-slate-400 hover:text-rose-600 cursor-pointer"
-                          title={`Hapus Bin ${bin} dari pilihan`}
-                        >
-                          <X className="w-3.5 h-3.5" />
-                        </button>
-                      </div>
-                    );
-                  })}
-                </div>
-                <p className="text-[10px] text-blue-700 dark:text-blue-300">
-                  Tip: Klik nama Bin di atas untuk memindahkan semua pallet yang tercentang ke Bin tersebut, atau klik <strong>Bagi Otomatis</strong> untuk membagi ke semua Bin terpilih.
-                </p>
-              </div>
-            )}
-
-            {/* Registered Warehouse Rack Multi-Select Grid */}
-            {masterWarehouses.length > 0 && (
-              <div className="border-t border-slate-100 dark:border-slate-800 pt-3 space-y-2.5">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <div className="flex items-center gap-1.5 text-xs font-bold text-slate-700 dark:text-slate-300">
-                      <Warehouse className="w-3.5 h-3.5 text-slate-500" />
-                      <span>Pilih dari Denah Rak:</span>
-                    </div>
-                    <select
-                      value={activePickerWarehouse?.id || ''}
-                      onChange={(e) => setSelectedWarehouseId(e.target.value)}
-                      className="px-2.5 py-1.5 text-xs font-semibold bg-slate-50 dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-lg text-slate-900 dark:text-white"
-                    >
-                      {masterWarehouses.map((wh) => (
-                        <option key={wh.id} value={wh.id}>
-                          {wh.locationGroup} — {wh.namaGudang} ({wh.rackLeftPrefix}/{wh.rackRightPrefix})
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-
-                  <div className="flex items-center gap-1.5">
-                    {(['ALL', 'LEFT', 'RIGHT'] as const).map((side) => (
-                      <button
-                        key={side}
-                        type="button"
-                        onClick={() => setBinSideTab(side)}
-                        className={`px-2.5 py-1 rounded-lg text-[11px] font-bold cursor-pointer transition-colors ${
-                          binSideTab === side
-                            ? 'bg-slate-900 dark:bg-blue-600 text-white'
-                            : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-200'
-                        }`}
-                      >
-                        {side === 'ALL'
-                          ? 'Semua Sisi'
-                          : side === 'LEFT'
-                          ? `Rak ${rackCfg.leftPrefix}`
-                          : `Rak ${rackCfg.rightPrefix}`}
-                      </button>
-                    ))}
-                    <input
-                      type="text"
-                      value={binSearch}
-                      onChange={(e) => setBinSearch(e.target.value)}
-                      placeholder="Cari Bin..."
-                      className="w-24 sm:w-32 px-2.5 py-1 text-xs bg-slate-50 dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-lg text-slate-900 dark:text-white"
-                    />
-                  </div>
-                </div>
-
-                <div className="grid grid-cols-4 sm:grid-cols-6 md:grid-cols-10 gap-1.5 max-h-40 overflow-y-auto p-1 bg-slate-50 dark:bg-slate-950/60 rounded-xl border border-slate-200 dark:border-slate-800">
-                  {filteredRackBins.map((bin) => {
-                    const isPicked = selectedTargetBins.includes(bin.toUpperCase());
-                    const cap = binCapacityInfoMap.get(bin.toUpperCase());
-                    const isFull = cap ? cap.remaining <= 0 : false;
-                    return (
-                      <button
-                        key={bin}
-                        type="button"
-                        onClick={() => toggleTargetBin(bin)}
-                        className={`px-2 py-1.5 rounded-lg border text-left transition-all cursor-pointer flex flex-col justify-between ${
-                          isPicked
-                            ? 'bg-blue-600 text-white border-blue-700 ring-2 ring-blue-300 dark:ring-blue-800'
-                            : isFull
-                            ? 'bg-rose-50 dark:bg-rose-950/30 border-rose-200 dark:border-rose-900 text-rose-700 dark:text-rose-300 hover:bg-rose-100'
-                            : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-700 text-slate-800 dark:text-slate-200 hover:border-blue-400'
-                        }`}
-                      >
-                        <div className="flex items-center justify-between gap-1">
-                          <span className="font-mono font-bold text-[11px]">{bin}</span>
-                          {isPicked && <Check className="w-3 h-3 shrink-0" />}
-                        </div>
-                        {cap && (
-                          <span
-                            className={`text-[9px] font-mono ${
-                              isPicked
-                                ? 'text-blue-100'
-                                : isFull
-                                ? 'text-rose-600 font-bold'
-                                : 'text-slate-400'
-                            }`}
-                          >
-                            {cap.occupied}/{cap.max}
-                          </span>
-                        )}
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-            )}
-          </div>
-
-          {/* PER-PALLET ALLOCATION TABLE */}
+          {/* PLOT PALLET KE BIN (PER-BIN CHECKLIST OR PER-PALLET TABLE) */}
           <div className="border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden bg-white dark:bg-slate-900">
             <div className="px-4 py-3 bg-slate-50 dark:bg-slate-800/60 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2">
                 <Layers className="w-4 h-4 text-blue-600" />
-                <h3 className="text-sm font-extrabold text-slate-900 dark:text-white">
-                  2. Daftar Pallet Surat Jalan ({sjPallets.length} Pallet)
-                </h3>
+                <div>
+                  <h3 className="text-sm font-extrabold text-slate-900 dark:text-white">
+                    Plot Pallet ke Bin ({sjPallets.length} Pallet)
+                  </h3>
+                  <p className="text-[11px] text-slate-500">
+                    Pilih atau tambahkan nomor Bin tujuan, lalu centang nomor pallet mana saja yang masuk ke Bin tersebut.
+                  </p>
+                </div>
               </div>
 
-              <button
-                type="button"
-                onClick={handleToggleCheckAll}
-                className="inline-flex items-center gap-1.5 text-xs font-bold text-slate-700 dark:text-slate-300 hover:text-blue-600 cursor-pointer"
-              >
-                {checkedPalletIds.size === sjPallets.length && sjPallets.length > 0 ? (
-                  <CheckSquare className="w-4 h-4 text-blue-600" />
-                ) : (
-                  <Square className="w-4 h-4" />
-                )}
-                <span>
-                  {checkedPalletIds.size === sjPallets.length ? 'Batal Pilih Semua' : 'Pilih Semua Pallet'}
-                </span>
-              </button>
+              <div className="inline-flex items-center p-0.5 rounded-lg bg-slate-200/80 dark:bg-slate-900 border border-slate-300 dark:border-slate-700 text-[11px]">
+                <button
+                  type="button"
+                  onClick={() => setAllocationMode('per_bin')}
+                  className={`px-2.5 py-1 rounded-md font-bold cursor-pointer transition-colors ${
+                    allocationMode === 'per_bin'
+                      ? 'bg-blue-600 text-white shadow-xs'
+                      : 'text-slate-600 dark:text-slate-300 hover:text-slate-900'
+                  }`}
+                >
+                  Per-Bin (Centang Pallet)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setAllocationMode('per_pallet')}
+                  className={`px-2.5 py-1 rounded-md font-bold cursor-pointer transition-colors ${
+                    allocationMode === 'per_pallet'
+                      ? 'bg-blue-600 text-white shadow-xs'
+                      : 'text-slate-600 dark:text-slate-300 hover:text-slate-900'
+                  }`}
+                >
+                  Tabel Per-Pallet
+                </button>
+              </div>
             </div>
 
             {sjPallets.length === 0 ? (
               <div className="p-6 text-center text-xs text-slate-500">
                 Surat Jalan ini tidak memiliki daftar pallet terhubung (atau data pallet belum tersinkron).
               </div>
-            ) : (
-              <div className="overflow-x-auto">
-                <table className="w-full text-xs text-left">
-                  <thead className="bg-slate-100 dark:bg-slate-800/80 text-slate-600 dark:text-slate-300 text-[11px] uppercase">
-                    <tr>
-                      <th className="py-2.5 px-3 w-8 text-center">Pilih</th>
-                      <th className="py-2.5 px-2 w-8 text-center">No</th>
-                      <th className="py-2.5 px-3">No. Pallet</th>
-                      <th className="py-2.5 px-3">Barang & Batch</th>
-                      <th className="py-2.5 px-3 text-center">Qty</th>
-                      <th className="py-2.5 px-3 text-center">Bin Asal</th>
-                      <th className="py-2.5 px-3 min-w-[230px]">Alokasi Bin Tujuan</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                    {sjPallets.map((p, idx) => {
-                      const isChecked = checkedPalletIds.has(p.id);
-                      const assignedBin = binByPalletId[p.id] || '';
-                      const batches = getPalletBatches(p);
-                      const quickDropdownOptions = Array.from(
-                        new Set([...selectedTargetBins, ...rackCfg.allSlots])
-                      );
-                      return (
-                        <tr
-                          key={p.id}
-                          className={`${
-                            assignedBin.trim()
-                              ? 'bg-emerald-50/40 dark:bg-emerald-950/10'
-                              : 'hover:bg-slate-50 dark:hover:bg-slate-800/40'
-                          }`}
+            ) : allocationMode === 'per_bin' ? (
+              <div className="p-4 space-y-4">
+                {/* Inline Bin Picker Bar (Langsung di dalam Plot Pallet ke Bin) */}
+                <div className="flex flex-col lg:flex-row gap-2 bg-slate-50 dark:bg-slate-800/50 p-2.5 rounded-xl border border-slate-200 dark:border-slate-700">
+                  {masterWarehouses.length > 0 && (
+                    <div className="flex flex-wrap items-center gap-2">
+                      {masterWarehouses.length > 1 && (
+                        <select
+                          value={activePickerWarehouse?.id || ''}
+                          onChange={(e) => setSelectedWarehouseId(e.target.value)}
+                          className="px-2.5 py-2 text-xs font-semibold bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-lg text-slate-900 dark:text-white"
                         >
-                          <td className="py-2.5 px-3 text-center">
-                            <button
-                              type="button"
-                              onClick={() => handleToggleCheckPallet(p.id)}
-                              className="cursor-pointer text-slate-500 hover:text-blue-600"
+                          {masterWarehouses.map((wh) => (
+                            <option key={wh.id} value={wh.id}>
+                              {wh.locationGroup} — {wh.namaGudang}
+                            </option>
+                          ))}
+                        </select>
+                      )}
+                      <select
+                        value=""
+                        onChange={(e) => {
+                          if (e.target.value) {
+                            addAndActivateTargetBin(e.target.value);
+                          }
+                        }}
+                        className="px-2.5 py-2 text-xs font-mono font-bold bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-lg text-slate-900 dark:text-white"
+                      >
+                        <option value="">+ Pilih Bin dari Denah Rak...</option>
+                        <optgroup label={`Sisi Kiri (${rackCfg.leftPrefix})`}>
+                          {rackCfg.slotsA.map((bin) => {
+                            const cap = binCapacityInfoMap.get(bin.toUpperCase());
+                            return (
+                              <option key={`opt-a-${bin}`} value={bin}>
+                                Bin {bin}{cap ? ` (${cap.occupied}/${cap.max})` : ''}
+                              </option>
+                            );
+                          })}
+                        </optgroup>
+                        <optgroup label={`Sisi Kanan (${rackCfg.rightPrefix})`}>
+                          {rackCfg.slotsB.map((bin) => {
+                            const cap = binCapacityInfoMap.get(bin.toUpperCase());
+                            return (
+                              <option key={`opt-b-${bin}`} value={bin}>
+                                Bin {bin}{cap ? ` (${cap.occupied}/${cap.max})` : ''}
+                              </option>
+                            );
+                          })}
+                        </optgroup>
+                      </select>
+                    </div>
+                  )}
+
+                  <div className="flex flex-1 gap-2">
+                    <input
+                      type="text"
+                      value={customBinInput}
+                      onChange={(e) => setCustomBinInput(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          handleAddCustomBins();
+                        }
+                      }}
+                      placeholder="Atau ketik Bin manual (cth: ML-1, ML-2)..."
+                      className="flex-1 px-3 py-2 text-xs font-mono bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-lg text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-blue-500"
+                    />
+                    <button
+                      type="button"
+                      onClick={handleAddCustomBins}
+                      className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold cursor-pointer shrink-0"
+                    >
+                      <Plus className="w-4 h-4" />
+                      <span>Tambah Bin</span>
+                    </button>
+                  </div>
+                </div>
+
+                {selectedTargetBins.length === 0 ? (
+                  <div className="p-5 rounded-xl border-2 border-dashed border-blue-300 dark:border-blue-800 bg-blue-50/50 dark:bg-blue-950/20 text-center space-y-3">
+                    <div className="text-xs font-bold text-slate-800 dark:text-slate-200">
+                      Pilih atau ketik nomor Bin di atas (atau klik cepat di bawah) untuk mulai mencentang nomor pallet.
+                    </div>
+                    <div className="flex flex-wrap items-center justify-center gap-2 max-w-md mx-auto">
+                      {rackCfg.slotsA.slice(0, 4).map((b) => (
+                        <button
+                          key={`quick-${b}`}
+                          type="button"
+                          onClick={() => toggleTargetBin(b)}
+                          className="px-3 py-1.5 rounded-lg bg-white dark:bg-slate-800 border border-blue-300 dark:border-blue-700 text-xs font-mono font-bold text-blue-700 dark:text-blue-300 hover:bg-blue-600 hover:text-white transition-colors cursor-pointer"
+                        >
+                          + Bin {b}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                ) : (
+                  <>
+                    {/* Bin Tabs Bar */}
+                    <div className="space-y-1.5">
+                      <div className="text-[11px] font-bold uppercase text-slate-500">
+                        Klik Bin di bawah untuk mencentang nomor palletnya:
+                      </div>
+                      <div className="flex flex-wrap gap-2">
+                        {selectedTargetBins.map((bin) => {
+                          const isActive = bin === activeTargetBin;
+                          const assignedCountHere = sjPallets.filter(
+                            (p) => (binByPalletId[p.id] || '').trim().toUpperCase() === bin
+                          ).length;
+                          const cap = binCapacityInfoMap.get(bin);
+                          const totalAfterPlot = (cap?.occupied || 0) + assignedCountHere;
+                          const isOverCap = cap ? totalAfterPlot > cap.max : false;
+
+                          return (
+                            <div
+                              key={`tab-${bin}`}
+                              className={`inline-flex items-center rounded-xl border transition-all ${
+                                isActive
+                                  ? 'bg-blue-600 text-white border-blue-700 shadow-sm ring-2 ring-blue-200 dark:ring-blue-900'
+                                  : 'bg-slate-50 dark:bg-slate-800 text-slate-800 dark:text-slate-200 border-slate-300 dark:border-slate-700 hover:border-blue-400'
+                              }`}
                             >
-                              {isChecked ? (
-                                <CheckSquare className="w-4 h-4 text-blue-600" />
-                              ) : (
-                                <Square className="w-4 h-4" />
-                              )}
-                            </button>
-                          </td>
-                          <td className="py-2.5 px-2 text-center font-mono text-slate-500">
-                            {idx + 1}
-                          </td>
-                          <td className="py-2.5 px-3 font-mono font-bold text-slate-900 dark:text-white">
-                            <div>{p.nomorPallet || '-'}</div>
-                            <div className="text-[10px] font-normal text-slate-400">
-                              {p.kodeItem}
-                            </div>
-                          </td>
-                          <td className="py-2.5 px-3">
-                            <div className="font-semibold text-slate-800 dark:text-slate-200">
-                              {p.namaBarang}
-                            </div>
-                            <div className="text-[10px] font-mono text-slate-500">
-                              {batches.length > 0
-                                ? batches
-                                    .map(
-                                      (b) =>
-                                        `${b.noBatch || '-'} (${b.boxAwal || '?'}-${b.boxAkhir || '?'})`
-                                    )
-                                    .join(', ')
-                                : p.noBatch || '-'}
-                            </div>
-                          </td>
-                          <td className="py-2.5 px-3 text-center font-mono font-bold">
-                            {p.qtyPallet} {p.unit}
-                          </td>
-                          <td className="py-2.5 px-3 text-center font-mono text-slate-600 dark:text-slate-300">
-                            <span className="px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700">
-                              {p.lokasiBin || '-'}
-                            </span>
-                          </td>
-                          <td className="py-2.5 px-3">
-                            <div className="flex items-center gap-1.5">
-                              <select
-                                value={
-                                  quickDropdownOptions.includes(assignedBin.trim().toUpperCase())
-                                    ? assignedBin.trim().toUpperCase()
-                                    : ''
-                                }
-                                onChange={(e) => {
-                                  if (e.target.value) {
-                                    handleRowBinChange(p.id, e.target.value);
-                                  }
-                                }}
-                                className="w-28 px-2 py-1.5 text-[11px] font-mono font-bold bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-lg text-slate-900 dark:text-white"
+                              <button
+                                type="button"
+                                onClick={() => setActiveTargetBin(bin)}
+                                className="px-3 py-2 text-left cursor-pointer flex items-center gap-2"
                               >
-                                <option value="">-- Pilih Bin --</option>
-                                {selectedTargetBins.length > 0 && (
-                                  <optgroup label="Bin Terpilih">
-                                    {selectedTargetBins.map((b) => (
-                                      <option key={`sel-${b}`} value={b}>
+                                <span className="font-mono font-extrabold text-xs">Bin {bin}</span>
+                                <span
+                                  className={`px-1.5 py-0.5 rounded text-[10px] font-mono font-bold ${
+                                    isActive
+                                      ? 'bg-white/20 text-white'
+                                      : isOverCap
+                                      ? 'bg-rose-100 text-rose-700'
+                                      : 'bg-blue-100 dark:bg-blue-950 text-blue-700 dark:text-blue-300'
+                                  }`}
+                                >
+                                  {assignedCountHere} plt
+                                  {cap ? ` (${totalAfterPlot}/${cap.max})` : ''}
+                                </span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => toggleTargetBin(bin)}
+                                className={`pr-2.5 pl-1 py-2 cursor-pointer ${
+                                  isActive
+                                    ? 'text-blue-100 hover:text-white'
+                                    : 'text-slate-400 hover:text-rose-600'
+                                }`}
+                                title={`Hapus Bin ${bin}`}
+                              >
+                                <X className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+
+                    {/* Active Bin Checklist Panel */}
+                    {activeTargetBin && (() => {
+                      const activeCap = binCapacityInfoMap.get(activeTargetBin);
+                      const assignedToActive = sjPallets.filter(
+                        (p) => (binByPalletId[p.id] || '').trim().toUpperCase() === activeTargetBin
+                      );
+                      const unassignedPallets = sjPallets.filter(
+                        (p) => !(binByPalletId[p.id] || '').trim()
+                      );
+                      const remainingCapForActive = activeCap
+                        ? Math.max(0, activeCap.remaining - assignedToActive.length)
+                        : null;
+                      const q = palletSearchTerm.trim().toLowerCase();
+                      const visiblePallets = q
+                        ? sjPallets.filter(
+                            (p) =>
+                              (p.nomorPallet || '').toLowerCase().includes(q) ||
+                              (p.namaBarang || '').toLowerCase().includes(q) ||
+                              (p.noBatch || '').toLowerCase().includes(q) ||
+                              (p.kodeItem || '').toLowerCase().includes(q)
+                          )
+                        : sjPallets;
+
+                      return (
+                        <div className="rounded-xl border-2 border-blue-200 dark:border-blue-900 bg-blue-50/40 dark:bg-blue-950/20 p-3.5 space-y-3">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className="px-2.5 py-1 rounded-lg bg-blue-600 text-white font-mono font-extrabold text-xs">
+                                Bin {activeTargetBin}
+                              </span>
+                              <span className="text-xs font-bold text-slate-800 dark:text-slate-200">
+                                {assignedToActive.length} Pallet dicentang
+                              </span>
+                              {activeCap && (
+                                <span
+                                  className={`text-[11px] font-mono font-bold px-2 py-0.5 rounded border ${
+                                    activeCap.occupied + assignedToActive.length > activeCap.max
+                                      ? 'bg-rose-100 text-rose-800 border-rose-300'
+                                      : 'bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 border-slate-300 dark:border-slate-700'
+                                  }`}
+                                >
+                                  Slot: {activeCap.occupied + assignedToActive.length}/{activeCap.max}
+                                  {remainingCapForActive !== null && remainingCapForActive > 0
+                                    ? ` · Sisa ${remainingCapForActive}`
+                                    : activeCap.occupied + assignedToActive.length > activeCap.max
+                                    ? ' · OVER'
+                                    : ' · PENUH'}
+                                </span>
+                              )}
+                            </div>
+
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <input
+                                type="text"
+                                value={palletSearchTerm}
+                                onChange={(e) => setPalletSearchTerm(e.target.value)}
+                                placeholder="Cari No. Pallet / Barang..."
+                                className="w-44 px-2.5 py-1.5 text-[11px] bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-lg text-slate-900 dark:text-white"
+                              />
+                              {remainingCapForActive !== null &&
+                                remainingCapForActive > 0 &&
+                                unassignedPallets.length > remainingCapForActive && (
+                                  <button
+                                    type="button"
+                                    onClick={() => handleCheckUnassignedIntoActiveBin(true)}
+                                    className="px-2.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-bold cursor-pointer"
+                                  >
+                                    Isi Sisa Slot ({remainingCapForActive} Plt)
+                                  </button>
+                                )}
+                              {unassignedPallets.length > 0 && (
+                                <button
+                                  type="button"
+                                  onClick={() => handleCheckUnassignedIntoActiveBin(false)}
+                                  className="px-2.5 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-[11px] font-bold cursor-pointer"
+                                >
+                                  Centang Semua Belum Diplot ({unassignedPallets.length})
+                                </button>
+                              )}
+                              {assignedToActive.length > 0 && (
+                                <button
+                                  type="button"
+                                  onClick={handleClearActiveBin}
+                                  className="px-2.5 py-1.5 rounded-lg bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-700 text-[11px] font-semibold text-slate-600 dark:text-slate-300 hover:bg-slate-100 cursor-pointer"
+                                >
+                                  Kosongkan Bin Ini
+                                </button>
+                              )}
+                            </div>
+                          </div>
+
+                          {/* Checkable Pallet Cards Grid */}
+                          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2 max-h-72 overflow-y-auto pr-1">
+                            {visiblePallets.map((p) => {
+                              const assignedBin = (binByPalletId[p.id] || '').trim().toUpperCase();
+                              const isCheckedHere = assignedBin === activeTargetBin;
+                              const isOtherBin = Boolean(assignedBin && !isCheckedHere);
+                              const batches = getPalletBatches(p);
+                              const batchStr =
+                                batches.length > 0
+                                  ? batches.map((b) => b.noBatch || '-').join(', ')
+                                  : p.noBatch || '-';
+
+                              return (
+                                <button
+                                  key={`chk-${p.id}`}
+                                  type="button"
+                                  onClick={() => handleTogglePalletForActiveBin(p.id)}
+                                  className={`p-2.5 rounded-xl border text-left transition-all cursor-pointer flex items-start gap-2.5 ${
+                                    isCheckedHere
+                                      ? 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-500 ring-1 ring-emerald-400 shadow-2xs'
+                                      : isOtherBin
+                                      ? 'bg-amber-50/70 dark:bg-amber-950/20 border-amber-300 dark:border-amber-800 hover:border-blue-400'
+                                      : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-700 hover:border-blue-400'
+                                  }`}
+                                >
+                                  <div className="pt-0.5 shrink-0">
+                                    {isCheckedHere ? (
+                                      <CheckSquare className="w-4 h-4 text-emerald-600" />
+                                    ) : (
+                                      <Square className="w-4 h-4 text-slate-400" />
+                                    )}
+                                  </div>
+                                  <div className="min-w-0 flex-1 space-y-1">
+                                    <div className="flex items-center justify-between gap-1.5">
+                                      <span className="font-mono font-extrabold text-xs text-slate-900 dark:text-white">
+                                        {p.nomorPallet || '-'}
+                                      </span>
+                                      <span className="font-mono font-bold text-[11px] text-blue-600 dark:text-blue-400 shrink-0">
+                                        {p.qtyPallet} {p.unit}
+                                      </span>
+                                    </div>
+                                    <div className="text-[11px] font-semibold text-slate-700 dark:text-slate-300 truncate">
+                                      {p.namaBarang}
+                                    </div>
+                                    <div className="flex flex-wrap items-center justify-between gap-1 text-[10px]">
+                                      <span className="font-mono text-slate-500 truncate max-w-[140px]">
+                                        Batch: {batchStr}
+                                      </span>
+                                      {isCheckedHere ? (
+                                        <span className="px-1.5 py-0.5 rounded bg-emerald-600 text-white font-bold font-mono">
+                                          ✓ Bin {activeTargetBin}
+                                        </span>
+                                      ) : isOtherBin ? (
+                                        <span className="px-1.5 py-0.5 rounded bg-amber-200/80 dark:bg-amber-900 text-amber-900 dark:text-amber-200 font-bold font-mono">
+                                          Di {assignedBin}
+                                        </span>
+                                      ) : (
+                                        <span className="px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-500 font-semibold">
+                                          Belum diplot
+                                        </span>
+                                      )}
+                                    </div>
+                                  </div>
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      );
+                    })()}
+                  </>
+                )}
+              </div>
+            ) : (
+              <>
+                <div className="px-4 py-2 bg-slate-50/70 dark:bg-slate-800/40 border-b border-slate-200 dark:border-slate-800 flex justify-end">
+                  <button
+                    type="button"
+                    onClick={handleToggleCheckAll}
+                    className="inline-flex items-center gap-1.5 text-xs font-bold text-slate-700 dark:text-slate-300 hover:text-blue-600 cursor-pointer"
+                  >
+                    {checkedPalletIds.size === sjPallets.length && sjPallets.length > 0 ? (
+                      <CheckSquare className="w-4 h-4 text-blue-600" />
+                    ) : (
+                      <Square className="w-4 h-4" />
+                    )}
+                    <span>
+                      {checkedPalletIds.size === sjPallets.length ? 'Batal Pilih Semua' : 'Pilih Semua Pallet'}
+                    </span>
+                  </button>
+                </div>
+                <div className="overflow-x-auto">
+                  <table className="w-full text-xs text-left">
+                    <thead className="bg-slate-100 dark:bg-slate-800/80 text-slate-600 dark:text-slate-300 text-[11px] uppercase">
+                      <tr>
+                        <th className="py-2.5 px-3 w-8 text-center">Pilih</th>
+                        <th className="py-2.5 px-2 w-8 text-center">No</th>
+                        <th className="py-2.5 px-3">No. Pallet</th>
+                        <th className="py-2.5 px-3">Barang & Batch</th>
+                        <th className="py-2.5 px-3 text-center">Qty</th>
+                        <th className="py-2.5 px-3 text-center">Bin Asal</th>
+                        <th className="py-2.5 px-3 min-w-[230px]">Alokasi Bin Tujuan</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                      {sjPallets.map((p, idx) => {
+                        const isChecked = checkedPalletIds.has(p.id);
+                        const assignedBin = binByPalletId[p.id] || '';
+                        const batches = getPalletBatches(p);
+                        const quickDropdownOptions = Array.from(
+                          new Set([...selectedTargetBins, ...rackCfg.allSlots])
+                        );
+                        return (
+                          <tr
+                            key={p.id}
+                            className={`${
+                              assignedBin.trim()
+                                ? 'bg-emerald-50/40 dark:bg-emerald-950/10'
+                                : 'hover:bg-slate-50 dark:hover:bg-slate-800/40'
+                            }`}
+                          >
+                            <td className="py-2.5 px-3 text-center">
+                              <button
+                                type="button"
+                                onClick={() => handleToggleCheckPallet(p.id)}
+                                className="cursor-pointer text-slate-500 hover:text-blue-600"
+                              >
+                                {isChecked ? (
+                                  <CheckSquare className="w-4 h-4 text-blue-600" />
+                                ) : (
+                                  <Square className="w-4 h-4" />
+                                )}
+                              </button>
+                            </td>
+                            <td className="py-2.5 px-2 text-center font-mono text-slate-500">
+                              {idx + 1}
+                            </td>
+                            <td className="py-2.5 px-3 font-mono font-bold text-slate-900 dark:text-white">
+                              <div>{p.nomorPallet || '-'}</div>
+                              <div className="text-[10px] font-normal text-slate-400">
+                                {p.kodeItem}
+                              </div>
+                            </td>
+                            <td className="py-2.5 px-3">
+                              <div className="font-semibold text-slate-800 dark:text-slate-200">
+                                {p.namaBarang}
+                              </div>
+                              <div className="text-[10px] font-mono text-slate-500">
+                                {batches.length > 0
+                                  ? batches
+                                      .map(
+                                        (b) =>
+                                          `${b.noBatch || '-'} (${b.boxAwal || '?'}-${b.boxAkhir || '?'})`
+                                      )
+                                      .join(', ')
+                                  : p.noBatch || '-'}
+                              </div>
+                            </td>
+                            <td className="py-2.5 px-3 text-center font-mono font-bold">
+                              {p.qtyPallet} {p.unit}
+                            </td>
+                            <td className="py-2.5 px-3 text-center font-mono text-slate-600 dark:text-slate-300">
+                              <span className="px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700">
+                                {p.lokasiBin || '-'}
+                              </span>
+                            </td>
+                            <td className="py-2.5 px-3">
+                              <div className="flex items-center gap-1.5">
+                                <select
+                                  value={
+                                    quickDropdownOptions.includes(assignedBin.trim().toUpperCase())
+                                      ? assignedBin.trim().toUpperCase()
+                                      : ''
+                                  }
+                                  onChange={(e) => {
+                                    if (e.target.value) {
+                                      handleRowBinChange(p.id, e.target.value);
+                                    }
+                                  }}
+                                  className="w-28 px-2 py-1.5 text-[11px] font-mono font-bold bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-lg text-slate-900 dark:text-white"
+                                >
+                                  <option value="">-- Pilih Bin --</option>
+                                  {selectedTargetBins.length > 0 && (
+                                    <optgroup label="Bin Terpilih">
+                                      {selectedTargetBins.map((b) => (
+                                        <option key={`sel-${b}`} value={b}>
+                                          {b}
+                                        </option>
+                                      ))}
+                                    </optgroup>
+                                  )}
+                                  <optgroup label={`Rak ${activePickerWarehouse?.namaGudang || 'Gudang'}`}>
+                                    {rackCfg.allSlots.map((b) => (
+                                      <option key={`rk-${b}`} value={b}>
                                         {b}
                                       </option>
                                     ))}
                                   </optgroup>
-                                )}
-                                <optgroup label={`Rak ${activePickerWarehouse?.namaGudang || 'Gudang'}`}>
-                                  {rackCfg.allSlots.map((b) => (
-                                    <option key={`rk-${b}`} value={b}>
-                                      {b}
-                                    </option>
-                                  ))}
-                                </optgroup>
-                              </select>
+                                </select>
 
-                              <ArrowRight className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                                <ArrowRight className="w-3.5 h-3.5 text-slate-400 shrink-0" />
 
-                              <input
-                                type="text"
-                                value={assignedBin}
-                                onChange={(e) => handleRowBinChange(p.id, e.target.value)}
-                                placeholder="Ketik Bin (cth: ML-1)"
-                                className={`w-28 px-2.5 py-1.5 text-xs font-mono font-bold rounded-lg border focus:outline-none focus:ring-2 focus:ring-blue-500 ${
-                                  assignedBin.trim()
-                                    ? 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-400 dark:border-emerald-700 text-emerald-900 dark:text-emerald-200'
-                                    : 'bg-white dark:bg-slate-800 border-slate-300 dark:border-slate-700 text-slate-900 dark:text-white'
-                                }`}
-                              />
-                            </div>
-                          </td>
-                        </tr>
-                      );
-                    })}
-                  </tbody>
-                </table>
-              </div>
+                                <input
+                                  type="text"
+                                  value={assignedBin}
+                                  onChange={(e) => handleRowBinChange(p.id, e.target.value)}
+                                  placeholder="Ketik Bin (cth: ML-1)"
+                                  className={`w-28 px-2.5 py-1.5 text-xs font-mono font-bold rounded-lg border focus:outline-none focus:ring-2 focus:ring-blue-500 ${
+                                    assignedBin.trim()
+                                      ? 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-400 dark:border-emerald-700 text-emerald-900 dark:text-emerald-200'
+                                      : 'bg-white dark:bg-slate-800 border-slate-300 dark:border-slate-700 text-slate-900 dark:text-white'
+                                  }`}
+                                />
+                              </div>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              </>
             )}
           </div>
         </div>

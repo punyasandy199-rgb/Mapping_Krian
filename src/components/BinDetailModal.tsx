@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import {
   PalletRecord,
   SuratJalanRecord,
@@ -57,6 +57,7 @@ interface BinDetailModalProps {
   onProcessOutbound?: (palletIds: string[], destination: string, petugas?: string) => Promise<void> | void;
   onRestoreOutbound?: (palletIds: string[]) => Promise<void> | void;
   onPlotPendingPallet?: (record: PalletRecord, targetBin: string) => Promise<void> | void;
+  onPlotPendingPalletsBatch?: (records: PalletRecord[], targetBin: string) => Promise<void> | void;
   onUpdateMasterWarehouse?: (updatedWarehouse: MasterWarehouse) => void;
 }
 
@@ -75,6 +76,7 @@ export const BinDetailModal: React.FC<BinDetailModalProps> = ({
   onProcessOutbound,
   onRestoreOutbound,
   onPlotPendingPallet,
+  onPlotPendingPalletsBatch,
   onUpdateMasterWarehouse
 }) => {
   const [isPrintManifestOpen, setIsPrintManifestOpen] = useState(false);
@@ -86,6 +88,12 @@ export const BinDetailModal: React.FC<BinDetailModalProps> = ({
   const [isEditingCap, setIsEditingCap] = useState(false);
   const [capInput, setCapInput] = useState('');
   const [plottingId, setPlottingId] = useState<string | null>(null);
+  const [selectedPendingIds, setSelectedPendingIds] = useState<Set<string>>(new Set());
+  const [isBulkPlotting, setIsBulkPlotting] = useState(false);
+
+  useEffect(() => {
+    setSelectedPendingIds(new Set());
+  }, [binCode, isOpen]);
 
   if (!isOpen || !binCode) return null;
 
@@ -172,12 +180,82 @@ export const BinDetailModal: React.FC<BinDetailModalProps> = ({
     try {
       setPlottingId(pallet.id);
       await onPlotPendingPallet(pallet, upperBin);
+      setSelectedPendingIds((prev) => {
+        const next = new Set(prev);
+        next.delete(pallet.id);
+        return next;
+      });
       setReorderSuccessMsg(`Pallet ${pallet.nomorPallet} berhasil diplot masuk ke Bin ${upperBin}!`);
       setTimeout(() => setReorderSuccessMsg(null), 3500);
     } catch (err) {
       console.error('Gagal plot pallet ke bin:', err);
     } finally {
       setPlottingId(null);
+    }
+  };
+
+  const selectedPendingList = pendingIncomingForBinGroup.filter((p) =>
+    selectedPendingIds.has(p.id)
+  );
+  const allPendingSelected =
+    pendingIncomingForBinGroup.length > 0 &&
+    pendingIncomingForBinGroup.every((p) => selectedPendingIds.has(p.id));
+
+  const togglePendingItem = (id: string) => {
+    setSelectedPendingIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  const toggleSelectAllPending = () => {
+    if (allPendingSelected) {
+      setSelectedPendingIds(new Set());
+    } else {
+      setSelectedPendingIds(new Set(pendingIncomingForBinGroup.map((p) => p.id)));
+    }
+  };
+
+  const handleBulkPlotToThisBin = async () => {
+    if (selectedPendingList.length === 0) return;
+    if (!onPlotPendingPalletsBatch && !onPlotPendingPallet) return;
+
+    const existingKeys = new Set(
+      activeItems.map((r) => (r.nomorPallet || '').trim().toUpperCase() || r.id)
+    );
+    const addedKeys = new Set<string>();
+    selectedPendingList.forEach((p) => {
+      const key = (p.nomorPallet || '').trim().toUpperCase() || p.id;
+      if (!existingKeys.has(key)) addedKeys.add(key);
+    });
+    const projectedTotal = uniqueActivePallets + addedKeys.size;
+    if (addedKeys.size > 0 && projectedTotal > maxCap) {
+      setReorderSuccessMsg(
+        `Bin ${upperBin} melebihi kapasitas (${projectedTotal}/${maxCap} Pallet). Kurangi centang atau naikkan kapasitas Bin.`
+      );
+      return;
+    }
+
+    try {
+      setIsBulkPlotting(true);
+      if (onPlotPendingPalletsBatch) {
+        await onPlotPendingPalletsBatch(selectedPendingList, upperBin);
+      } else if (onPlotPendingPallet) {
+        for (const p of selectedPendingList) {
+          await onPlotPendingPallet(p, upperBin);
+        }
+      }
+      setSelectedPendingIds(new Set());
+      setReorderSuccessMsg(
+        `${selectedPendingList.length} Pallet berhasil diplot sekaligus ke Bin ${upperBin}!`
+      );
+      setTimeout(() => setReorderSuccessMsg(null), 3500);
+    } catch (err) {
+      console.error('Gagal plot batch pallet ke bin:', err);
+    } finally {
+      setIsBulkPlotting(false);
     }
   };
 
@@ -405,45 +483,84 @@ export const BinDetailModal: React.FC<BinDetailModalProps> = ({
           </div>
         )}
 
-        {/* Incoming Operan Siap Plot ke Bin ini */}
-        {onPlotPendingPallet && pendingIncomingForBinGroup.length > 0 && (
+        {/* Incoming Operan Siap Plot ke Bin ini (Bisa Centang Banyak) */}
+        {(onPlotPendingPalletsBatch || onPlotPendingPallet) && pendingIncomingForBinGroup.length > 0 && (
           <div className="mb-3 p-3 rounded-xl bg-indigo-50/80 dark:bg-indigo-950/30 border border-indigo-200 dark:border-indigo-800 space-y-2">
-            <div className="flex items-center justify-between gap-2 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
               <span className="font-extrabold text-indigo-950 dark:text-indigo-200 flex items-center gap-1.5">
                 <ArrowRightLeft className="w-3.5 h-3.5 text-indigo-600" />
                 Operan Masuk ke {canonicalWhForBin} Menunggu Plot ({pendingIncomingForBinGroup.length} Pallet)
               </span>
-              {uniqueActivePallets >= maxCap && (
-                <span className="text-[10px] font-bold text-rose-600 flex items-center gap-1">
-                  <AlertTriangle className="w-3 h-3" /> Bin {upperBin} penuh
-                </span>
-              )}
-            </div>
-            <div className="space-y-1.5 max-h-32 overflow-y-auto pr-1">
-              {pendingIncomingForBinGroup.map((p) => (
-                <div
-                  key={p.id}
-                  className="bg-white dark:bg-slate-900 rounded-lg border border-indigo-200 dark:border-indigo-800 px-2.5 py-1.5 flex items-center justify-between gap-2 text-[11px]"
+              <div className="flex flex-wrap items-center gap-1.5">
+                {uniqueActivePallets >= maxCap && (
+                  <span className="text-[10px] font-bold text-rose-600 flex items-center gap-1 mr-1">
+                    <AlertTriangle className="w-3 h-3" /> Bin {upperBin} penuh
+                  </span>
+                )}
+                <button
+                  type="button"
+                  onClick={toggleSelectAllPending}
+                  className="px-2 py-1 rounded-md border border-indigo-300 dark:border-indigo-700 bg-white dark:bg-slate-900 text-indigo-700 dark:text-indigo-200 font-bold text-[10px] cursor-pointer"
                 >
-                  <div className="flex flex-wrap items-center gap-1.5 min-w-0">
-                    <span className="font-mono font-bold px-1.5 py-0.5 rounded bg-amber-100 dark:bg-amber-950 text-amber-900 dark:text-amber-200">
-                      {p.nomorPallet}
-                    </span>
-                    <span className="font-semibold truncate max-w-[200px]">{p.namaBarang}</span>
-                    <span className="text-slate-500">
-                      ({p.qtyPallet} {p.unit} · Batch {p.noBatch || '-'})
-                    </span>
-                  </div>
-                  <button
-                    type="button"
-                    disabled={plottingId === p.id}
-                    onClick={() => handleQuickPlotToThisBin(p)}
-                    className="px-2.5 py-1 rounded-md bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-[10px] shrink-0 disabled:opacity-50 cursor-pointer"
+                  {allPendingSelected ? 'Batal Pilih' : 'Pilih Semua'}
+                </button>
+                <button
+                  type="button"
+                  disabled={selectedPendingList.length === 0 || isBulkPlotting}
+                  onClick={handleBulkPlotToThisBin}
+                  className="px-2.5 py-1 rounded-md bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-[10px] disabled:opacity-40 cursor-pointer"
+                >
+                  {isBulkPlotting
+                    ? 'Menyimpan...'
+                    : `Plot Tercentang ke ${upperBin} (${selectedPendingList.length})`}
+                </button>
+              </div>
+            </div>
+            <div className="space-y-1.5 max-h-36 overflow-y-auto pr-1">
+              {pendingIncomingForBinGroup.map((p) => {
+                const isChecked = selectedPendingIds.has(p.id);
+                return (
+                  <div
+                    key={p.id}
+                    onClick={() => togglePendingItem(p.id)}
+                    className={`rounded-lg border px-2.5 py-1.5 flex items-center justify-between gap-2 text-[11px] cursor-pointer transition-colors ${
+                      isChecked
+                        ? 'bg-indigo-100/80 dark:bg-indigo-900/50 border-indigo-500'
+                        : 'bg-white dark:bg-slate-900 border-indigo-200 dark:border-indigo-800 hover:border-indigo-400'
+                    }`}
                   >
-                    {plottingId === p.id ? 'Menyimpan...' : `Plot ke ${upperBin}`}
-                  </button>
-                </div>
-              ))}
+                    <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                      <input
+                        type="checkbox"
+                        checked={isChecked}
+                        onChange={() => togglePendingItem(p.id)}
+                        onClick={(e) => e.stopPropagation()}
+                        className="h-3.5 w-3.5 rounded border-indigo-300 text-indigo-600 cursor-pointer shrink-0"
+                      />
+                      <span className="font-mono font-bold px-1.5 py-0.5 rounded bg-amber-100 dark:bg-amber-950 text-amber-900 dark:text-amber-200">
+                        {p.nomorPallet}
+                      </span>
+                      <span className="font-semibold truncate max-w-[190px]">{p.namaBarang}</span>
+                      <span className="text-slate-500">
+                        ({p.qtyPallet} {p.unit} · Batch {p.noBatch || '-'})
+                      </span>
+                    </div>
+                    {onPlotPendingPallet && (
+                      <button
+                        type="button"
+                        disabled={plottingId === p.id || isBulkPlotting}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          handleQuickPlotToThisBin(p);
+                        }}
+                        className="px-2.5 py-1 rounded-md bg-slate-100 hover:bg-indigo-600 hover:text-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 font-bold text-[10px] shrink-0 disabled:opacity-50 cursor-pointer"
+                      >
+                        {plottingId === p.id ? 'Menyimpan...' : `Plot ke ${upperBin}`}
+                      </button>
+                    )}
+                  </div>
+                );
+              })}
             </div>
           </div>
         )}

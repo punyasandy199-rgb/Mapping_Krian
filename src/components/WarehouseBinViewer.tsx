@@ -10,7 +10,16 @@ import {
   mapGroupToCanonicalWarehouse
 } from '../types/warehouse';
 import { sortBinRecordsByLoadingOrder } from '../utils/binSorting';
-import { MapPin, Box, ArrowDown, ArrowRightLeft, CheckCircle2, AlertTriangle } from 'lucide-react';
+import {
+  MapPin,
+  Box,
+  ArrowDown,
+  ArrowRightLeft,
+  CheckCircle2,
+  AlertTriangle,
+  CheckSquare,
+  Square
+} from 'lucide-react';
 
 interface WarehouseBinViewerProps {
   records: PalletRecord[];
@@ -18,6 +27,7 @@ interface WarehouseBinViewerProps {
   masterWarehouses?: MasterWarehouse[];
   onSelectBin?: (binCode: string) => void;
   onPlotPendingPallet?: (record: PalletRecord, targetBin: string) => Promise<void> | void;
+  onPlotPendingPalletsBatch?: (records: PalletRecord[], targetBin: string) => Promise<void> | void;
 }
 
 export const WarehouseBinViewer: React.FC<WarehouseBinViewerProps> = ({
@@ -25,11 +35,14 @@ export const WarehouseBinViewer: React.FC<WarehouseBinViewerProps> = ({
   activeWarehouse,
   masterWarehouses = DEFAULT_MASTER_WAREHOUSES,
   onSelectBin,
-  onPlotPendingPallet
+  onPlotPendingPallet,
+  onPlotPendingPalletsBatch
 }) => {
   const [selectedBin, setSelectedBin] = useState<string | null>(null);
-  const [pendingPlotBins, setPendingPlotBins] = useState<Record<string, string>>({});
   const [plottingId, setPlottingId] = useState<string | null>(null);
+  const [isBulkPlotting, setIsBulkPlotting] = useState(false);
+  const [selectedPendingIds, setSelectedPendingIds] = useState<Set<string>>(new Set());
+  const [bulkPlotBin, setBulkPlotBin] = useState<string>('');
   const [plotFeedback, setPlotFeedback] = useState<string | null>(null);
 
   const rackConfig = useMemo(() => getWarehouseRackSlots(activeWarehouse), [activeWarehouse]);
@@ -41,7 +54,9 @@ export const WarehouseBinViewer: React.FC<WarehouseBinViewerProps> = ({
   useEffect(() => {
     setSelectedBin(null);
     setRangeFilter('all');
-  }, [activeWarehouse?.id]);
+    setSelectedPendingIds(new Set());
+    setBulkPlotBin(rackConfig.slotsA[0] || '');
+  }, [activeWarehouse?.id, rackConfig.slotsA]);
 
   // Group records by bin location (exclude pendingBinPlot so empty bin counts stay clean)
   const binMap = useMemo(() => {
@@ -79,9 +94,83 @@ export const WarehouseBinViewer: React.FC<WarehouseBinViewerProps> = ({
     });
   }, [records, masterWarehouses, activeCanonicalWh]);
 
+  const effectiveBulkBin = (bulkPlotBin || rackConfig.slotsA[0] || '').trim().toUpperCase();
+
+  const togglePendingSelection = (id: string) => {
+    setSelectedPendingIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  const selectedPendingPallets = useMemo(
+    () => pendingIncomingPallets.filter((p) => selectedPendingIds.has(p.id)),
+    [pendingIncomingPallets, selectedPendingIds]
+  );
+
+  const allPendingSelected =
+    pendingIncomingPallets.length > 0 &&
+    pendingIncomingPallets.every((p) => selectedPendingIds.has(p.id));
+
+  const toggleSelectAllPending = () => {
+    if (allPendingSelected) {
+      setSelectedPendingIds(new Set());
+    } else {
+      setSelectedPendingIds(new Set(pendingIncomingPallets.map((p) => p.id)));
+    }
+  };
+
+  const handleBulkPlotToBin = async () => {
+    if (selectedPendingPallets.length === 0) return;
+    if (!effectiveBulkBin || effectiveBulkBin === 'BELUM PLOT') return;
+    if (!onPlotPendingPalletsBatch && !onPlotPendingPallet) return;
+
+    const existingUniqueInBin = new Set(
+      (binMap.get(effectiveBulkBin) || [])
+        .filter((r) => r.status !== 'OUT')
+        .map((r) => (r.nomorPallet || '').trim().toUpperCase() || r.id)
+    );
+    const addedUnique = new Set<string>();
+    selectedPendingPallets.forEach((p) => {
+      const key = (p.nomorPallet || '').trim().toUpperCase() || p.id;
+      if (!existingUniqueInBin.has(key)) addedUnique.add(key);
+    });
+    const maxCap = getBinMaxCapacity(effectiveBulkBin, activeWarehouse);
+    const projectedTotal = existingUniqueInBin.size + addedUnique.size;
+    if (addedUnique.size > 0 && projectedTotal > maxCap) {
+      setPlotFeedback(
+        `Bin ${effectiveBulkBin} melebihi kapasitas (${projectedTotal}/${maxCap} Pallet). Kurangi centang atau pilih Bin lain.`
+      );
+      return;
+    }
+
+    try {
+      setIsBulkPlotting(true);
+      setPlotFeedback(null);
+      if (onPlotPendingPalletsBatch) {
+        await onPlotPendingPalletsBatch(selectedPendingPallets, effectiveBulkBin);
+      } else if (onPlotPendingPallet) {
+        for (const p of selectedPendingPallets) {
+          await onPlotPendingPallet(p, effectiveBulkBin);
+        }
+      }
+      setSelectedPendingIds(new Set());
+      setPlotFeedback(
+        `${selectedPendingPallets.length} Pallet berhasil diplot sekaligus ke Bin ${effectiveBulkBin}!`
+      );
+      setTimeout(() => setPlotFeedback(null), 3500);
+    } catch (err) {
+      console.error('Gagal plot batch pallet ke bin:', err);
+    } finally {
+      setIsBulkPlotting(false);
+    }
+  };
+
   const handleConfirmPlotBin = async (pallet: PalletRecord) => {
     if (!onPlotPendingPallet) return;
-    const chosenBin = (pendingPlotBins[pallet.id] || rackConfig.slotsA[0] || '').trim().toUpperCase();
+    const chosenBin = effectiveBulkBin;
     if (!chosenBin || chosenBin === 'BELUM PLOT') return;
     const currentCount = binUniqueCountMap.get(chosenBin) || 0;
     const maxCap = getBinMaxCapacity(chosenBin, activeWarehouse);
@@ -101,6 +190,11 @@ export const WarehouseBinViewer: React.FC<WarehouseBinViewerProps> = ({
       setPlottingId(pallet.id);
       setPlotFeedback(null);
       await onPlotPendingPallet(pallet, chosenBin);
+      setSelectedPendingIds((prev) => {
+        const next = new Set(prev);
+        next.delete(pallet.id);
+        return next;
+      });
       setPlotFeedback(`Pallet ${pallet.nomorPallet} berhasil diplot ke Bin ${chosenBin}!`);
       setTimeout(() => setPlotFeedback(null), 3500);
     } catch (err) {
@@ -184,10 +278,10 @@ export const WarehouseBinViewer: React.FC<WarehouseBinViewerProps> = ({
         </div>
       )}
 
-      {/* Queue: Operan Masuk — Siap Plot ke Bin */}
+      {/* Queue: Operan Masuk — Siap Plot ke Bin (Mode Centang Per-Bin) */}
       {pendingIncomingPallets.length > 0 && (
         <div className="rounded-2xl border-2 border-indigo-300 dark:border-indigo-800 bg-indigo-50/70 dark:bg-indigo-950/30 p-4 space-y-3">
-          <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
             <div className="flex items-center gap-2.5">
               <div className="p-2 rounded-xl bg-indigo-600 text-white shadow-xs">
                 <ArrowRightLeft className="w-4 h-4" />
@@ -197,99 +291,134 @@ export const WarehouseBinViewer: React.FC<WarehouseBinViewerProps> = ({
                   Operan Masuk ke {activeCanonicalWh} — Siap Plot ke Bin ({pendingIncomingPallets.length} Pallet)
                 </h4>
                 <p className="text-[11px] text-indigo-700 dark:text-indigo-300">
-                  Pallet di bawah otomatis berpindah dari gudang asal. Pilih nomor Bin tujuan lalu klik <strong>Plot ke Bin</strong>.
+                  Pilih 1 Bin tujuan lalu centang nomor-nomor pallet yang masuk ke Bin tersebut untuk plot sekaligus.
                 </p>
               </div>
             </div>
+
+            {(onPlotPendingPalletsBatch || onPlotPendingPallet) && (
+              <div className="flex flex-wrap items-center gap-2 bg-white dark:bg-slate-900 p-2 rounded-xl border border-indigo-200 dark:border-indigo-800">
+                <span className="text-[11px] font-bold text-slate-600 dark:text-slate-300">
+                  Bin Tujuan:
+                </span>
+                <select
+                  value={effectiveBulkBin}
+                  onChange={(e) => setBulkPlotBin(e.target.value)}
+                  className="font-mono text-xs font-bold bg-slate-50 dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-lg px-2.5 py-1.5 text-slate-900 dark:text-slate-100"
+                >
+                  <optgroup label={`Sisi Kiri (${rackConfig.leftPrefix}) · Maks ${rackConfig.leftMaxPalletsPerBin} Pallet`}>
+                    {rackConfig.slotsA.map((slot) => {
+                      const used = binUniqueCountMap.get(slot) || 0;
+                      const cap = getBinMaxCapacity(slot, activeWarehouse);
+                      const full = used >= cap;
+                      return (
+                        <option key={slot} value={slot}>
+                          Bin {slot} ({used}/{cap} Pallet){full ? ' [PENUH]' : ''}
+                        </option>
+                      );
+                    })}
+                  </optgroup>
+                  <optgroup label={`Sisi Kanan (${rackConfig.rightPrefix}) · Maks ${rackConfig.rightMaxPalletsPerBin} Pallet`}>
+                    {rackConfig.slotsB.map((slot) => {
+                      const used = binUniqueCountMap.get(slot) || 0;
+                      const cap = getBinMaxCapacity(slot, activeWarehouse);
+                      const full = used >= cap;
+                      return (
+                        <option key={slot} value={slot}>
+                          Bin {slot} ({used}/{cap} Pallet){full ? ' [PENUH]' : ''}
+                        </option>
+                      );
+                    })}
+                  </optgroup>
+                </select>
+
+                <button
+                  type="button"
+                  onClick={toggleSelectAllPending}
+                  className="px-2.5 py-1.5 rounded-lg border border-indigo-300 dark:border-indigo-700 bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-200 font-bold text-xs flex items-center gap-1.5 cursor-pointer hover:bg-indigo-100"
+                >
+                  {allPendingSelected ? (
+                    <CheckSquare className="w-3.5 h-3.5" />
+                  ) : (
+                    <Square className="w-3.5 h-3.5" />
+                  )}
+                  <span>{allPendingSelected ? 'Batal Semua' : 'Centang Semua'}</span>
+                </button>
+
+                <button
+                  type="button"
+                  disabled={selectedPendingPallets.length === 0 || isBulkPlotting}
+                  onClick={handleBulkPlotToBin}
+                  className="px-3.5 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs shadow-xs transition-colors disabled:opacity-40 cursor-pointer whitespace-nowrap"
+                >
+                  {isBulkPlotting
+                    ? 'Menyimpan...'
+                    : `Plot Tercentang ke Bin ${effectiveBulkBin} (${selectedPendingPallets.length} Plt)`}
+                </button>
+              </div>
+            )}
           </div>
 
-          <div className="space-y-2 max-h-64 overflow-y-auto pr-1">
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-2 max-h-72 overflow-y-auto pr-1">
             {pendingIncomingPallets.map((pallet) => {
               const lastOper =
                 pallet.operHistory && pallet.operHistory.length > 0
                   ? pallet.operHistory[pallet.operHistory.length - 1]
                   : null;
-              const selectedTarget =
-                pendingPlotBins[pallet.id] || rackConfig.slotsA[0] || '';
+              const isChecked = selectedPendingIds.has(pallet.id);
               return (
                 <div
                   key={pallet.id}
-                  className="bg-white dark:bg-slate-900 rounded-xl border border-indigo-200 dark:border-indigo-800 p-3 flex flex-col lg:flex-row lg:items-center justify-between gap-3 text-xs"
+                  onClick={() => togglePendingSelection(pallet.id)}
+                  className={`rounded-xl border p-3 flex items-start justify-between gap-2.5 text-xs transition-colors cursor-pointer ${
+                    isChecked
+                      ? 'bg-indigo-100/80 dark:bg-indigo-900/50 border-indigo-500 ring-1 ring-indigo-500'
+                      : 'bg-white dark:bg-slate-900 border-indigo-200 dark:border-indigo-800 hover:border-indigo-400'
+                  }`}
                 >
-                  <div className="space-y-1">
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <span className="font-mono font-extrabold px-2 py-0.5 rounded bg-amber-100 dark:bg-amber-950 text-amber-900 dark:text-amber-200 border border-amber-300 dark:border-amber-800">
-                        {pallet.nomorPallet}
-                      </span>
-                      <span className="font-bold text-slate-900 dark:text-white">
-                        {pallet.namaBarang}
-                      </span>
-                      <span className="font-mono font-bold text-blue-600 dark:text-blue-400">
-                        ({pallet.qtyPallet} {pallet.unit})
-                      </span>
-                    </div>
-                    <div className="text-[11px] text-slate-500 flex flex-wrap items-center gap-2">
-                      <span>Batch: <strong>{pallet.noBatch || '-'}</strong></span>
-                      <span>&bull;</span>
-                      <span>
-                        Oper dari: <strong>{lastOper?.dariGudang || pallet.gudangAsal || '-'}</strong>
-                      </span>
-                      {lastOper?.tanggalOper && (
-                        <>
-                          <span>&bull;</span>
-                          <span>{new Date(lastOper.tanggalOper).toLocaleString('id-ID')}</span>
-                        </>
-                      )}
+                  <div className="flex items-start gap-2.5 min-w-0">
+                    <input
+                      type="checkbox"
+                      checked={isChecked}
+                      onChange={() => togglePendingSelection(pallet.id)}
+                      onClick={(e) => e.stopPropagation()}
+                      className="mt-1 h-4 w-4 rounded border-indigo-300 text-indigo-600 focus:ring-indigo-500 cursor-pointer shrink-0"
+                    />
+                    <div className="space-y-1 min-w-0">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="font-mono font-extrabold px-2 py-0.5 rounded bg-amber-100 dark:bg-amber-950 text-amber-900 dark:text-amber-200 border border-amber-300 dark:border-amber-800">
+                          {pallet.nomorPallet}
+                        </span>
+                        <span className="font-bold text-slate-900 dark:text-white truncate">
+                          {pallet.namaBarang}
+                        </span>
+                        <span className="font-mono font-bold text-blue-600 dark:text-blue-400">
+                          ({pallet.qtyPallet} {pallet.unit})
+                        </span>
+                      </div>
+                      <div className="text-[11px] text-slate-500 flex flex-wrap items-center gap-1.5">
+                        <span>Batch: <strong>{pallet.noBatch || '-'}</strong></span>
+                        <span>&bull;</span>
+                        <span>
+                          Oper dari: <strong>{lastOper?.dariGudang || pallet.gudangAsal || '-'}</strong>
+                        </span>
+                      </div>
                     </div>
                   </div>
 
                   {onPlotPendingPallet && (
-                    <div className="flex items-center gap-2 shrink-0">
-                      <select
-                        value={selectedTarget}
-                        onChange={(e) =>
-                          setPendingPlotBins((prev) => ({
-                            ...prev,
-                            [pallet.id]: e.target.value
-                          }))
-                        }
-                        className="font-mono text-xs font-bold bg-slate-50 dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-lg px-2.5 py-2 text-slate-900 dark:text-slate-100"
-                      >
-                        <optgroup label={`Sisi Kiri (${rackConfig.leftPrefix}) · Maks ${rackConfig.leftMaxPalletsPerBin} Pallet`}>
-                          {rackConfig.slotsA.map((slot) => {
-                            const used = binUniqueCountMap.get(slot) || 0;
-                            const cap = getBinMaxCapacity(slot, activeWarehouse);
-                            const full = used >= cap;
-                            return (
-                              <option key={slot} value={slot}>
-                                Bin {slot} ({used}/{cap} Pallet){full ? ' [PENUH]' : ''}
-                              </option>
-                            );
-                          })}
-                        </optgroup>
-                        <optgroup label={`Sisi Kanan (${rackConfig.rightPrefix}) · Maks ${rackConfig.rightMaxPalletsPerBin} Pallet`}>
-                          {rackConfig.slotsB.map((slot) => {
-                            const used = binUniqueCountMap.get(slot) || 0;
-                            const cap = getBinMaxCapacity(slot, activeWarehouse);
-                            const full = used >= cap;
-                            return (
-                              <option key={slot} value={slot}>
-                                Bin {slot} ({used}/{cap} Pallet){full ? ' [PENUH]' : ''}
-                              </option>
-                            );
-                          })}
-                        </optgroup>
-                      </select>
-
-                      <button
-                        type="button"
-                        disabled={plottingId === pallet.id}
-                        onClick={() => handleConfirmPlotBin(pallet)}
-                        className="px-3.5 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs shadow-xs transition-colors disabled:opacity-50 cursor-pointer whitespace-nowrap"
-                      >
-                        {plottingId === pallet.id ? 'Menyimpan...' : 'Plot ke Bin'}
-                      </button>
-                    </div>
+                    <button
+                      type="button"
+                      disabled={plottingId === pallet.id || isBulkPlotting}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        handleConfirmPlotBin(pallet);
+                      }}
+                      title={`Plot langsung ke Bin ${effectiveBulkBin}`}
+                      className="px-2.5 py-1.5 rounded-lg bg-slate-100 hover:bg-indigo-600 hover:text-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 font-bold text-[11px] transition-colors disabled:opacity-50 cursor-pointer whitespace-nowrap shrink-0"
+                    >
+                      {plottingId === pallet.id ? '...' : `Plot → ${effectiveBulkBin}`}
+                    </button>
                   )}
                 </div>
               );

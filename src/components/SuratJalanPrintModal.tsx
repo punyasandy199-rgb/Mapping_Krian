@@ -47,6 +47,16 @@ interface PickedItemRow {
   beratKg: number;
 }
 
+interface ProductSummaryRow {
+  kodeItem: string;
+  namaBarang: string;
+  detailBarang: string;
+  noBatchText: string;
+  jumlahPallet: number;
+  qtyBox: number;
+  totalKg: number;
+}
+
 // Helper ambil tanggal saja (DD/MM/YYYY) tanpa jam
 function extractDateOnly(val?: string): string {
   if (!val) return '';
@@ -340,6 +350,98 @@ function buildPickedRowsForRecord(
   return fallback;
 }
 
+function buildProductSummaryRows(
+  targetRecord: SuratJalanRecord,
+  pickedRows: PickedItemRow[],
+  masterItems: MasterItem[]
+): ProductSummaryRow[] {
+  if (targetRecord.itemsSummary && targetRecord.itemsSummary.length > 0) {
+    return targetRecord.itemsSummary.map((item) => {
+      const resolvedKode = resolveExternalKodeBarang(item, masterItems);
+      const matchingPicked = pickedRows.filter(
+        (pr) =>
+          (resolvedKode !== '-' && pr.kodeItem === resolvedKode) ||
+          pr.namaBarang.trim().toLowerCase() === (item.namaBarang || '').trim().toLowerCase()
+      );
+      const batches = new Set<string>();
+      (item.noBatchList || []).forEach((b) => {
+        if (b && b.trim() && b.trim() !== '-') batches.add(b.trim());
+      });
+      if (batches.size === 0) {
+        matchingPicked.forEach((pr) => {
+          if (pr.batchEntries.length > 0) {
+            pr.batchEntries.forEach((be) => {
+              if (be.noBatch && be.noBatch.trim()) batches.add(be.noBatch.trim());
+            });
+          } else if (pr.noBatch && pr.noBatch.trim() && pr.noBatch.trim() !== '-') {
+            batches.add(pr.noBatch.trim());
+          }
+        });
+      }
+      const jumlahPallet =
+        item.nomorPalletList && item.nomorPalletList.length > 0
+          ? item.nomorPalletList.length
+          : matchingPicked.length || 0;
+
+      return {
+        kodeItem: resolvedKode,
+        namaBarang: item.namaBarang || '-',
+        detailBarang: item.detailBarang || '-',
+        noBatchText: batches.size > 0 ? Array.from(batches).join(', ') : '-',
+        jumlahPallet,
+        qtyBox: Number(item.qtyBox) || 0,
+        totalKg: Number(item.totalKg) || 0
+      };
+    });
+  }
+
+  if (pickedRows.length === 0) return [];
+  const grouped = new Map<
+    string,
+    {
+      kodeItem: string;
+      namaBarang: string;
+      batches: Set<string>;
+      jumlahPallet: number;
+      qtyBox: number;
+      totalKg: number;
+    }
+  >();
+
+  pickedRows.forEach((pr) => {
+    const key = `${pr.kodeItem}__${pr.namaBarang}`.toLowerCase();
+    const existing = grouped.get(key) || {
+      kodeItem: pr.kodeItem,
+      namaBarang: pr.namaBarang,
+      batches: new Set<string>(),
+      jumlahPallet: 0,
+      qtyBox: 0,
+      totalKg: 0
+    };
+    existing.jumlahPallet += 1;
+    existing.qtyBox += pr.qtyBox;
+    existing.totalKg += pr.beratKg;
+    if (pr.batchEntries.length > 0) {
+      pr.batchEntries.forEach((be) => {
+        if (be.noBatch && be.noBatch.trim()) existing.batches.add(be.noBatch.trim());
+      });
+    } else if (pr.noBatch && pr.noBatch.trim() && pr.noBatch.trim() !== '-') {
+      existing.batches.add(pr.noBatch.trim());
+    }
+    grouped.set(key, existing);
+  });
+
+  return Array.from(grouped.values()).map((g) => ({
+    kodeItem: g.kodeItem,
+    namaBarang: g.namaBarang,
+    detailBarang: '-',
+    noBatchText: g.batches.size > 0 ? Array.from(g.batches).join(', ') : '-',
+    jumlahPallet: g.jumlahPallet,
+    qtyBox: g.qtyBox,
+    totalKg: g.totalKg
+  }));
+}
+
 function buildLeftMetaRows(targetRecord: SuratJalanRecord) {
   const displayTanggalCetak =
     extractDateOnly(targetRecord.tglJamCetakCustom) ||
@@ -401,7 +503,10 @@ export const SuratJalanPrintModal: React.FC<SuratJalanPrintModalProps> = ({
 }) => {
   const [activeDocIndex, setActiveDocIndex] = useState(0);
   const [printModel, setPrintModel] = useState<SuratJalanPrintModel>(initialPrintModel);
-  const [includePalletAppendixExternal, setIncludePalletAppendixExternal] = useState<boolean>(false);
+  const [includeProductList, setIncludeProductList] = useState<boolean>(false);
+  const [includePalletList, setIncludePalletList] = useState<boolean>(
+    initialPrintModel !== 'external'
+  );
   const [printFallbackUrl, setPrintFallbackUrl] = useState<string | null>(null);
   const [printNotice, setPrintNotice] = useState<string | null>(null);
 
@@ -417,6 +522,7 @@ export const SuratJalanPrintModal: React.FC<SuratJalanPrintModalProps> = ({
     if (isOpen) {
       setActiveDocIndex(0);
       setPrintModel(initialPrintModel);
+      setIncludePalletList(initialPrintModel !== 'external');
     } else {
       setPrintFallbackUrl(null);
       setPrintNotice(null);
@@ -425,6 +531,7 @@ export const SuratJalanPrintModal: React.FC<SuratJalanPrintModalProps> = ({
 
   const handleSwitchPrintModel = (nextModel: SuratJalanPrintModel) => {
     setPrintModel(nextModel);
+    setIncludePalletList(nextModel !== 'external');
     onPrintModelChange?.(nextModel);
   };
 
@@ -785,99 +892,17 @@ export const SuratJalanPrintModal: React.FC<SuratJalanPrintModalProps> = ({
       }
     });
 
-    // 7. LANJUTAN LANGSUNG DI HALAMAN YANG SAMA: LIST ITEM / PALLET YANG DIAMBIL (1-2 spasi di bawah Distribusi)
-    if (pickedRows.length > 0) {
+    const productRows = buildProductSummaryRows(targetRecord, pickedRows, masterItems);
+    const shouldPrintProducts = includeProductList && productRows.length > 0;
+    const shouldPrintPallets = includePalletList && pickedRows.length > 0;
+
+    // 7. LANJUTAN LANGSUNG DI HALAMAN YANG SAMA: LIST PRODUK &/ATAU LIST PALLET
+    if (shouldPrintProducts || shouldPrintPallets) {
       const fullPageLimitY = 280 - marginY; // Konsisten dengan marginY (9mm atas & 9mm bawah)
-      currentY += 6; // 1-2 spasi di bawah Distribusi
-
-      if (currentY + 18 > fullPageLimitY) {
-        doc.addPage([215, 280], 'portrait');
-        currentY = marginY;
-      }
-
-      doc.setFont('helvetica', 'bold');
-      doc.setFontSize(7.5);
-      doc.text(
-        `LIST ITEM / PALLET YANG DIAMBIL (${pickedRows.length} Pallet) - No. SJ: ${targetRecord.noSuratJalan} | Vendor: ${targetRecord.namaVendorArmada || '-'}`,
-        marginX,
-        currentY + 2
-      );
-      currentY += 4.5;
-
-      // Sum = 210mm
-      const pWidths = [8, 24, 26, 50, 15, 26, 28, 16, 17];
-      const pHeaders = ['No', 'No. Pallet', 'Kode Item', 'Nama Barang', 'Bin', 'No. Batch', 'Range Box', 'Qty', 'Kg'];
-
-      const drawPickedHeader = (yPos: number) => {
-        doc.rect(marginX, yPos, contentWidth, 5.5);
-        let curX = marginX;
-        doc.setFont('helvetica', 'bold');
-        doc.setFontSize(6.8);
-        pWidths.forEach((w, idx) => {
-          if (idx > 0) doc.line(curX, yPos, curX, yPos + 5.5);
-          doc.text(pHeaders[idx], curX + w / 2, yPos + 3.8, { align: 'center' });
-          curX += w;
-        });
-      };
-
-      drawPickedHeader(currentY);
       currentY += 5.5;
 
-      doc.setFont('helvetica', 'normal');
-      doc.setFontSize(6.8);
-      pickedRows.forEach((row, idx) => {
-        const lineCount = row.batchEntries.length > 1 ? row.batchEntries.length : 1;
-        const rH = lineCount > 1 ? Math.max(5.2, lineCount * 3.6 + 1.6) : 5.2;
-        if (currentY + rH > fullPageLimitY) {
-          doc.addPage([215, 280], 'portrait');
-          currentY = marginY;
-          drawPickedHeader(currentY);
-          currentY += 5.5;
-          doc.setFont('helvetica', 'normal');
-          doc.setFontSize(6.8);
-        }
-
-        doc.rect(marginX, currentY, contentWidth, rH);
-        let curX = marginX;
-        const cells = [
-          String(idx + 1),
-          row.noPallet,
-          row.kodeItem,
-          row.namaBarang,
-          row.lokasiBin,
-          row.noBatch,
-          row.rangeBox,
-          String(row.qtyBox),
-          row.beratKg.toLocaleString('id-ID')
-        ];
-        pWidths.forEach((w, cIdx) => {
-          if (cIdx > 0) doc.line(curX, currentY, curX, currentY + rH);
-          const align = cIdx === 2 || cIdx === 3 ? 'left' : 'center';
-          const textX = align === 'left' ? curX + 1.5 : curX + w / 2;
-
-          if (lineCount > 1 && cIdx === 5) {
-            row.batchEntries.forEach((b, bIdx) => {
-              const bText = doc.splitTextToSize(b.noBatch || '-', w - 2.5)[0] || '';
-              doc.text(bText, textX, currentY + 3.4 + bIdx * 3.6, { align });
-            });
-          } else if (lineCount > 1 && cIdx === 6) {
-            row.batchEntries.forEach((b, bIdx) => {
-              const s = (b.boxAwal || '').trim();
-              const e = (b.boxAkhir || '').trim();
-              const rStr = s && e ? `${s} - ${e}` : s || e || '-';
-              const rText = doc.splitTextToSize(rStr, w - 2.5)[0] || '';
-              doc.text(rText, textX, currentY + 3.4 + bIdx * 3.6, { align });
-            });
-          } else {
-            const clipped = doc.splitTextToSize(cells[cIdx], w - 2.5)[0] || '';
-            doc.text(clipped, textX, currentY + 3.6, { align });
-          }
-          curX += w;
-        });
-        currentY += rH;
-      });
-
-      if (qrDataUrl) {
+      const drawQrReceiveBox = () => {
+        if (!qrDataUrl) return;
         const qrBoxH = 23;
         if (currentY + qrBoxH + 3 > fullPageLimitY) {
           doc.addPage([215, 280], 'portrait');
@@ -909,6 +934,214 @@ export const SuratJalanPrintModal: React.FC<SuratJalanPrintModalProps> = ({
           marginX + 3,
           currentY + 16.4
         );
+        currentY += qrBoxH;
+      };
+
+      if (shouldPrintProducts) {
+        if (currentY + 18 > fullPageLimitY) {
+          doc.addPage([215, 280], 'portrait');
+          currentY = marginY;
+        }
+
+        doc.setFont('helvetica', 'bold');
+        doc.setFontSize(7.5);
+        doc.text(
+          `LIST PRODUK SURAT JALAN (${productRows.length} Item) - No. SJ: ${targetRecord.noSuratJalan} | Vendor: ${targetRecord.namaVendorArmada || '-'}`,
+          marginX,
+          currentY + 2
+        );
+        currentY += 4.5;
+
+        // Sum = 207mm (= contentWidth)
+        const prWidths = [8, 30, 54, 35, 32, 14, 16, 18];
+        const prHeaders = ['No', 'Kode Item', 'Nama Barang', 'Detail Barang', 'No. Batch', 'Pallet', 'Qty (Box)', 'Berat (Kg)'];
+
+        const drawProductHeader = (yPos: number) => {
+          doc.rect(marginX, yPos, contentWidth, 5.5);
+          let curX = marginX;
+          doc.setFont('helvetica', 'bold');
+          doc.setFontSize(6.8);
+          prWidths.forEach((w, idx) => {
+            if (idx > 0) doc.line(curX, yPos, curX, yPos + 5.5);
+            doc.text(prHeaders[idx], curX + w / 2, yPos + 3.8, { align: 'center' });
+            curX += w;
+          });
+        };
+
+        drawProductHeader(currentY);
+        currentY += 5.5;
+
+        doc.setFont('helvetica', 'normal');
+        doc.setFontSize(6.8);
+        productRows.forEach((row, idx) => {
+          const batchLines: string[] = doc.splitTextToSize(row.noBatchText || '-', prWidths[4] - 2.5);
+          const namaLines: string[] = doc.splitTextToSize(row.namaBarang || '-', prWidths[2] - 2.5);
+          const lineCount = Math.max(batchLines.length, namaLines.length, 1);
+          const rH = Math.max(5.2, lineCount * 3.5 + 1.8);
+
+          if (currentY + rH > fullPageLimitY) {
+            doc.addPage([215, 280], 'portrait');
+            currentY = marginY;
+            drawProductHeader(currentY);
+            currentY += 5.5;
+            doc.setFont('helvetica', 'normal');
+            doc.setFontSize(6.8);
+          }
+
+          doc.rect(marginX, currentY, contentWidth, rH);
+          let curX = marginX;
+          const cells = [
+            String(idx + 1),
+            row.kodeItem,
+            row.namaBarang,
+            row.detailBarang,
+            row.noBatchText,
+            String(row.jumlahPallet),
+            String(row.qtyBox),
+            row.totalKg.toLocaleString('id-ID')
+          ];
+          prWidths.forEach((w, cIdx) => {
+            if (cIdx > 0) doc.line(curX, currentY, curX, currentY + rH);
+            const align = cIdx === 1 || cIdx === 2 || cIdx === 3 ? 'left' : 'center';
+            const textX = align === 'left' ? curX + 1.5 : curX + w / 2;
+            if (cIdx === 2 && namaLines.length > 1) {
+              namaLines.forEach((ln, li) => doc.text(ln, textX, currentY + 3.4 + li * 3.5, { align }));
+            } else if (cIdx === 4 && batchLines.length > 1) {
+              batchLines.forEach((ln, li) => doc.text(ln, textX, currentY + 3.4 + li * 3.5, { align }));
+            } else {
+              const clipped = doc.splitTextToSize(cells[cIdx], w - 2.5)[0] || '';
+              doc.text(clipped, textX, currentY + 3.6, { align });
+            }
+            curX += w;
+          });
+          currentY += rH;
+        });
+
+        // Total row for List Produk
+        doc.rect(marginX, currentY, contentWidth, 5.2);
+        const totalPalletPos = marginX + prWidths[0] + prWidths[1] + prWidths[2] + prWidths[3] + prWidths[4];
+        doc.line(totalPalletPos, currentY, totalPalletPos, currentY + 5.2);
+        doc.line(totalPalletPos + prWidths[5], currentY, totalPalletPos + prWidths[5], currentY + 5.2);
+        doc.line(totalPalletPos + prWidths[5] + prWidths[6], currentY, totalPalletPos + prWidths[5] + prWidths[6], currentY + 5.2);
+        doc.setFont('helvetica', 'bold');
+        doc.setFontSize(6.8);
+        doc.text('TOTAL PRODUK', marginX + (totalPalletPos - marginX) / 2, currentY + 3.6, { align: 'center' });
+        doc.text(
+          String(productRows.reduce((s, r) => s + r.jumlahPallet, 0)),
+          totalPalletPos + prWidths[5] / 2,
+          currentY + 3.6,
+          { align: 'center' }
+        );
+        doc.text(
+          String(targetRecord.grandTotalBox),
+          totalPalletPos + prWidths[5] + prWidths[6] / 2,
+          currentY + 3.6,
+          { align: 'center' }
+        );
+        doc.text(
+          targetRecord.grandTotalKg.toLocaleString('id-ID'),
+          totalPalletPos + prWidths[5] + prWidths[6] + prWidths[7] / 2,
+          currentY + 3.6,
+          { align: 'center' }
+        );
+        currentY += 5.2;
+
+        if (!shouldPrintPallets) {
+          drawQrReceiveBox();
+        } else {
+          currentY += 4.0;
+        }
+      }
+
+      if (shouldPrintPallets) {
+        if (currentY + 18 > fullPageLimitY) {
+          doc.addPage([215, 280], 'portrait');
+          currentY = marginY;
+        }
+
+        doc.setFont('helvetica', 'bold');
+        doc.setFontSize(7.5);
+        doc.text(
+          `LIST ITEM / PALLET YANG DIAMBIL (${pickedRows.length} Pallet) - No. SJ: ${targetRecord.noSuratJalan} | Vendor: ${targetRecord.namaVendorArmada || '-'}`,
+          marginX,
+          currentY + 2
+        );
+        currentY += 4.5;
+
+        // Sum = 207mm (= contentWidth)
+        const pWidths = [8, 23, 25, 49, 15, 26, 28, 16, 17];
+        const pHeaders = ['No', 'No. Pallet', 'Kode Item', 'Nama Barang', 'Bin', 'No. Batch', 'Range Box', 'Qty', 'Kg'];
+
+        const drawPickedHeader = (yPos: number) => {
+          doc.rect(marginX, yPos, contentWidth, 5.5);
+          let curX = marginX;
+          doc.setFont('helvetica', 'bold');
+          doc.setFontSize(6.8);
+          pWidths.forEach((w, idx) => {
+            if (idx > 0) doc.line(curX, yPos, curX, yPos + 5.5);
+            doc.text(pHeaders[idx], curX + w / 2, yPos + 3.8, { align: 'center' });
+            curX += w;
+          });
+        };
+
+        drawPickedHeader(currentY);
+        currentY += 5.5;
+
+        doc.setFont('helvetica', 'normal');
+        doc.setFontSize(6.8);
+        pickedRows.forEach((row, idx) => {
+          const lineCount = row.batchEntries.length > 1 ? row.batchEntries.length : 1;
+          const rH = lineCount > 1 ? Math.max(5.2, lineCount * 3.6 + 1.6) : 5.2;
+          if (currentY + rH > fullPageLimitY) {
+            doc.addPage([215, 280], 'portrait');
+            currentY = marginY;
+            drawPickedHeader(currentY);
+            currentY += 5.5;
+            doc.setFont('helvetica', 'normal');
+            doc.setFontSize(6.8);
+          }
+
+          doc.rect(marginX, currentY, contentWidth, rH);
+          let curX = marginX;
+          const cells = [
+            String(idx + 1),
+            row.noPallet,
+            row.kodeItem,
+            row.namaBarang,
+            row.lokasiBin,
+            row.noBatch,
+            row.rangeBox,
+            String(row.qtyBox),
+            row.beratKg.toLocaleString('id-ID')
+          ];
+          pWidths.forEach((w, cIdx) => {
+            if (cIdx > 0) doc.line(curX, currentY, curX, currentY + rH);
+            const align = cIdx === 2 || cIdx === 3 ? 'left' : 'center';
+            const textX = align === 'left' ? curX + 1.5 : curX + w / 2;
+
+            if (lineCount > 1 && cIdx === 5) {
+              row.batchEntries.forEach((b, bIdx) => {
+                const bText = doc.splitTextToSize(b.noBatch || '-', w - 2.5)[0] || '';
+                doc.text(bText, textX, currentY + 3.4 + bIdx * 3.6, { align });
+              });
+            } else if (lineCount > 1 && cIdx === 6) {
+              row.batchEntries.forEach((b, bIdx) => {
+                const s = (b.boxAwal || '').trim();
+                const e = (b.boxAkhir || '').trim();
+                const rStr = s && e ? `${s} - ${e}` : s || e || '-';
+                const rText = doc.splitTextToSize(rStr, w - 2.5)[0] || '';
+                doc.text(rText, textX, currentY + 3.4 + bIdx * 3.6, { align });
+              });
+            } else {
+              const clipped = doc.splitTextToSize(cells[cIdx], w - 2.5)[0] || '';
+              doc.text(clipped, textX, currentY + 3.6, { align });
+            }
+            curX += w;
+          });
+          currentY += rH;
+        });
+
+        drawQrReceiveBox();
       }
     }
   };
@@ -1231,94 +1464,18 @@ export const SuratJalanPrintModal: React.FC<SuratJalanPrintModalProps> = ({
     );
     doc.text('+Surat jalan ini dicetak secara manual', marginX, footY + 3.8);
 
-    // Optional Page 2 Appendix for picked pallets if toggled ON
-    if (includePalletAppendixExternal && pickedRows.length > 0) {
+    const productRows = buildProductSummaryRows(targetRecord, pickedRows, masterItems);
+    const shouldPrintExtProducts = includeProductList && productRows.length > 0;
+    const shouldPrintExtPallets = includePalletList && pickedRows.length > 0;
+
+    // Optional Page 2 Appendix for List Produk &/atau List Pallet
+    if (shouldPrintExtProducts || shouldPrintExtPallets) {
       doc.addPage('a4', 'portrait');
       let appY = marginY;
-      const appContentW = pageWidth - marginX * 2; // 186mm
-      doc.setFont('helvetica', 'bold');
-      doc.setFontSize(9.5);
-      doc.text(
-        `LAMPIRAN LIST ITEM / PALLET DIAMBIL (${pickedRows.length} Pallet) - No. SJ: ${targetRecord.noSuratJalan}`,
-        marginX,
-        appY + 4
-      );
-      appY += 8;
+      const appContentW = pageWidth - marginX * 2; // 202mm
 
-      const pWidths = [8, 22, 24, 44, 14, 24, 24, 12, 14]; // sum = 186mm
-      const pHeaders = ['No', 'No. Pallet', 'Kode Item', 'Nama Barang', 'Bin', 'No. Batch', 'Range Box', 'Qty', 'Kg'];
-
-      const drawAppHeader = (yPos: number) => {
-        doc.setFillColor(229, 231, 235);
-        doc.rect(marginX, yPos, appContentW, 6, 'FD');
-        let curX = marginX;
-        doc.setFont('helvetica', 'bold');
-        doc.setFontSize(7.0);
-        pWidths.forEach((w, idx) => {
-          if (idx > 0) doc.line(curX, yPos, curX, yPos + 6);
-          doc.text(pHeaders[idx], curX + w / 2, yPos + 4.1, { align: 'center' });
-          curX += w;
-        });
-      };
-
-      drawAppHeader(appY);
-      appY += 6;
-
-      doc.setFont('helvetica', 'normal');
-      doc.setFontSize(7.0);
-      pickedRows.forEach((row, idx) => {
-        const lineCount = row.batchEntries.length > 1 ? row.batchEntries.length : 1;
-        const rH = lineCount > 1 ? Math.max(5.5, lineCount * 3.8 + 1.6) : 5.5;
-        if (appY + rH > pageHeight - 15) {
-          doc.addPage('a4', 'portrait');
-          appY = marginY;
-          drawAppHeader(appY);
-          appY += 6;
-          doc.setFont('helvetica', 'normal');
-          doc.setFontSize(7.0);
-        }
-
-        doc.rect(marginX, appY, appContentW, rH);
-        let curX = marginX;
-        const cells = [
-          String(idx + 1),
-          row.noPallet,
-          row.kodeItem,
-          row.namaBarang,
-          row.lokasiBin,
-          row.noBatch,
-          row.rangeBox,
-          String(row.qtyBox),
-          row.beratKg.toLocaleString('id-ID')
-        ];
-        pWidths.forEach((w, cIdx) => {
-          if (cIdx > 0) doc.line(curX, appY, curX, appY + rH);
-          const align = cIdx === 2 || cIdx === 3 ? 'left' : 'center';
-          const textX = align === 'left' ? curX + 1.5 : curX + w / 2;
-
-          if (lineCount > 1 && cIdx === 5) {
-            row.batchEntries.forEach((b, bIdx) => {
-              const bText = doc.splitTextToSize(b.noBatch || '-', w - 2.5)[0] || '';
-              doc.text(bText, textX, appY + 3.5 + bIdx * 3.8, { align });
-            });
-          } else if (lineCount > 1 && cIdx === 6) {
-            row.batchEntries.forEach((b, bIdx) => {
-              const s = (b.boxAwal || '').trim();
-              const e = (b.boxAkhir || '').trim();
-              const rStr = s && e ? `${s} - ${e}` : s || e || '-';
-              const rText = doc.splitTextToSize(rStr, w - 2.5)[0] || '';
-              doc.text(rText, textX, appY + 3.5 + bIdx * 3.8, { align });
-            });
-          } else {
-            const clipped = doc.splitTextToSize(cells[cIdx], w - 2.5)[0] || '';
-            doc.text(clipped, textX, appY + 3.8, { align });
-          }
-          curX += w;
-        });
-        appY += rH;
-      });
-
-      if (qrDataUrl) {
+      const drawExtQrReceiveBox = () => {
+        if (!qrDataUrl || pickedRows.length === 0) return;
         const qrBoxH = 24;
         if (appY + qrBoxH + 3 > pageHeight - 10) {
           doc.addPage('a4', 'portrait');
@@ -1350,6 +1507,202 @@ export const SuratJalanPrintModal: React.FC<SuratJalanPrintModalProps> = ({
           marginX + 3,
           appY + 17.2
         );
+        appY += qrBoxH;
+      };
+
+      if (shouldPrintExtProducts) {
+        doc.setFont('helvetica', 'bold');
+        doc.setFontSize(9.5);
+        doc.text(
+          `LAMPIRAN LIST PRODUK SURAT JALAN (${productRows.length} Item) - No. SJ: ${targetRecord.noSuratJalan}`,
+          marginX,
+          appY + 4
+        );
+        appY += 8;
+
+        const prWidths = [8, 30, 52, 34, 30, 14, 16, 18]; // sum = 202mm
+        const prHeaders = ['No', 'Kode Item', 'Nama Barang', 'Detail Barang', 'No. Batch', 'Pallet', 'Qty (Box)', 'Berat (Kg)'];
+
+        const drawExtProdHeader = (yPos: number) => {
+          doc.setFillColor(229, 231, 235);
+          doc.rect(marginX, yPos, appContentW, 6, 'FD');
+          let curX = marginX;
+          doc.setFont('helvetica', 'bold');
+          doc.setFontSize(7.2);
+          prWidths.forEach((w, idx) => {
+            if (idx > 0) doc.line(curX, yPos, curX, yPos + 6);
+            doc.text(prHeaders[idx], curX + w / 2, yPos + 4.1, { align: 'center' });
+            curX += w;
+          });
+        };
+
+        drawExtProdHeader(appY);
+        appY += 6;
+
+        doc.setFont('helvetica', 'normal');
+        doc.setFontSize(7.2);
+        productRows.forEach((row, idx) => {
+          const batchLines: string[] = doc.splitTextToSize(row.noBatchText || '-', prWidths[4] - 2.5);
+          const namaLines: string[] = doc.splitTextToSize(row.namaBarang || '-', prWidths[2] - 2.5);
+          const lineCount = Math.max(batchLines.length, namaLines.length, 1);
+          const rH = Math.max(5.8, lineCount * 3.8 + 1.8);
+          if (appY + rH > pageHeight - 15) {
+            doc.addPage('a4', 'portrait');
+            appY = marginY;
+            drawExtProdHeader(appY);
+            appY += 6;
+            doc.setFont('helvetica', 'normal');
+            doc.setFontSize(7.2);
+          }
+
+          doc.rect(marginX, appY, appContentW, rH);
+          let curX = marginX;
+          const cells = [
+            String(idx + 1),
+            row.kodeItem,
+            row.namaBarang,
+            row.detailBarang,
+            row.noBatchText,
+            String(row.jumlahPallet),
+            String(row.qtyBox),
+            row.totalKg.toLocaleString('id-ID')
+          ];
+          prWidths.forEach((w, cIdx) => {
+            if (cIdx > 0) doc.line(curX, appY, curX, appY + rH);
+            const align = cIdx === 1 || cIdx === 2 || cIdx === 3 ? 'left' : 'center';
+            const textX = align === 'left' ? curX + 1.5 : curX + w / 2;
+            if (cIdx === 2 && namaLines.length > 1) {
+              namaLines.forEach((ln, li) => doc.text(ln, textX, appY + 3.6 + li * 3.8, { align }));
+            } else if (cIdx === 4 && batchLines.length > 1) {
+              batchLines.forEach((ln, li) => doc.text(ln, textX, appY + 3.6 + li * 3.8, { align }));
+            } else {
+              const clipped = doc.splitTextToSize(cells[cIdx], w - 2.5)[0] || '';
+              doc.text(clipped, textX, appY + 3.9, { align });
+            }
+            curX += w;
+          });
+          appY += rH;
+        });
+
+        doc.rect(marginX, appY, appContentW, 5.8);
+        const totalPalletPos = marginX + prWidths[0] + prWidths[1] + prWidths[2] + prWidths[3] + prWidths[4];
+        doc.line(totalPalletPos, appY, totalPalletPos, appY + 5.8);
+        doc.line(totalPalletPos + prWidths[5], appY, totalPalletPos + prWidths[5], appY + 5.8);
+        doc.line(totalPalletPos + prWidths[5] + prWidths[6], appY, totalPalletPos + prWidths[5] + prWidths[6], appY + 5.8);
+        doc.setFont('helvetica', 'bold');
+        doc.setFontSize(7.2);
+        doc.text('TOTAL PRODUK', marginX + (totalPalletPos - marginX) / 2, appY + 4.0, { align: 'center' });
+        doc.text(
+          String(productRows.reduce((s, r) => s + r.jumlahPallet, 0)),
+          totalPalletPos + prWidths[5] / 2,
+          appY + 4.0,
+          { align: 'center' }
+        );
+        doc.text(
+          String(targetRecord.grandTotalBox),
+          totalPalletPos + prWidths[5] + prWidths[6] / 2,
+          appY + 4.0,
+          { align: 'center' }
+        );
+        doc.text(
+          targetRecord.grandTotalKg.toLocaleString('id-ID'),
+          totalPalletPos + prWidths[5] + prWidths[6] + prWidths[7] / 2,
+          appY + 4.0,
+          { align: 'center' }
+        );
+        appY += 5.8;
+
+        if (!shouldPrintExtPallets) {
+          drawExtQrReceiveBox();
+        } else {
+          appY += 6;
+        }
+      }
+
+      if (shouldPrintExtPallets) {
+        doc.setFont('helvetica', 'bold');
+        doc.setFontSize(9.5);
+        doc.text(
+          `LAMPIRAN LIST ITEM / PALLET DIAMBIL (${pickedRows.length} Pallet) - No. SJ: ${targetRecord.noSuratJalan}`,
+          marginX,
+          appY + 4
+        );
+        appY += 8;
+
+        const pWidths = [8, 22, 26, 48, 15, 25, 26, 15, 17]; // sum = 202mm
+        const pHeaders = ['No', 'No. Pallet', 'Kode Item', 'Nama Barang', 'Bin', 'No. Batch', 'Range Box', 'Qty', 'Kg'];
+
+        const drawAppHeader = (yPos: number) => {
+          doc.setFillColor(229, 231, 235);
+          doc.rect(marginX, yPos, appContentW, 6, 'FD');
+          let curX = marginX;
+          doc.setFont('helvetica', 'bold');
+          doc.setFontSize(7.0);
+          pWidths.forEach((w, idx) => {
+            if (idx > 0) doc.line(curX, yPos, curX, yPos + 6);
+            doc.text(pHeaders[idx], curX + w / 2, yPos + 4.1, { align: 'center' });
+            curX += w;
+          });
+        };
+
+        drawAppHeader(appY);
+        appY += 6;
+
+        doc.setFont('helvetica', 'normal');
+        doc.setFontSize(7.0);
+        pickedRows.forEach((row, idx) => {
+          const lineCount = row.batchEntries.length > 1 ? row.batchEntries.length : 1;
+          const rH = lineCount > 1 ? Math.max(5.5, lineCount * 3.8 + 1.6) : 5.5;
+          if (appY + rH > pageHeight - 15) {
+            doc.addPage('a4', 'portrait');
+            appY = marginY;
+            drawAppHeader(appY);
+            appY += 6;
+            doc.setFont('helvetica', 'normal');
+            doc.setFontSize(7.0);
+          }
+
+          doc.rect(marginX, appY, appContentW, rH);
+          let curX = marginX;
+          const cells = [
+            String(idx + 1),
+            row.noPallet,
+            row.kodeItem,
+            row.namaBarang,
+            row.lokasiBin,
+            row.noBatch,
+            row.rangeBox,
+            String(row.qtyBox),
+            row.beratKg.toLocaleString('id-ID')
+          ];
+          pWidths.forEach((w, cIdx) => {
+            if (cIdx > 0) doc.line(curX, appY, curX, appY + rH);
+            const align = cIdx === 2 || cIdx === 3 ? 'left' : 'center';
+            const textX = align === 'left' ? curX + 1.5 : curX + w / 2;
+
+            if (lineCount > 1 && cIdx === 5) {
+              row.batchEntries.forEach((b, bIdx) => {
+                const bText = doc.splitTextToSize(b.noBatch || '-', w - 2.5)[0] || '';
+                doc.text(bText, textX, appY + 3.5 + bIdx * 3.8, { align });
+              });
+            } else if (lineCount > 1 && cIdx === 6) {
+              row.batchEntries.forEach((b, bIdx) => {
+                const s = (b.boxAwal || '').trim();
+                const e = (b.boxAkhir || '').trim();
+                const rStr = s && e ? `${s} - ${e}` : s || e || '-';
+                const rText = doc.splitTextToSize(rStr, w - 2.5)[0] || '';
+                doc.text(rText, textX, appY + 3.5 + bIdx * 3.8, { align });
+              });
+            } else {
+              const clipped = doc.splitTextToSize(cells[cIdx], w - 2.5)[0] || '';
+              doc.text(clipped, textX, appY + 3.8, { align });
+            }
+            curX += w;
+          });
+          appY += rH;
+        });
+
+        drawExtQrReceiveBox();
       }
     }
   };
@@ -1462,6 +1815,10 @@ export const SuratJalanPrintModal: React.FC<SuratJalanPrintModalProps> = ({
     docsList.map((targetRecord, docIdx) => {
       const leftMetaRows = buildLeftMetaRows(targetRecord);
       const pickedRows = buildPickedRowsForRecord(targetRecord, palletRecords);
+      const productRows = buildProductSummaryRows(targetRecord, pickedRows, masterItems);
+      const shouldShowProducts = includeProductList && productRows.length > 0;
+      const shouldShowPallets = includePalletList && pickedRows.length > 0;
+      const hasExternalAppendix = shouldShowProducts || shouldShowPallets;
       const isVisibleInPreview = isPortal || docIdx === activeDocIndex;
       const isLastDoc = docIdx === docsList.length - 1;
 
@@ -1476,7 +1833,7 @@ export const SuratJalanPrintModal: React.FC<SuratJalanPrintModalProps> = ({
               className={`sj-print-sheet-external bg-white text-black w-full min-h-[1080px] print:min-h-[278mm] px-6 py-7 print:px-0 print:py-0 border border-slate-400 print:border-none shadow-md flex flex-col justify-between ${
                 isVisibleInPreview ? 'flex' : 'hidden'
               } ${
-                !isLastDoc || (includePalletAppendixExternal && pickedRows.length > 0)
+                !isLastDoc || hasExternalAppendix
                   ? 'sj-print-page-break'
                   : ''
               }`}
@@ -1692,135 +2049,230 @@ export const SuratJalanPrintModal: React.FC<SuratJalanPrintModalProps> = ({
               </div>
             </div>
 
-            {/* Optional Page 2 Appendix for Picked Pallets */}
-            {includePalletAppendixExternal && pickedRows.length > 0 && (
+            {/* Optional Page 2 Appendix for List Produk &/atau List Pallet */}
+            {hasExternalAppendix && (
               <div
-                className={`sj-print-sheet bg-white text-black w-full px-6 py-6 print:px-0 print:py-0 border border-slate-400 print:border-none shadow-md mt-4 print:mt-0 ${
+                className={`sj-print-sheet bg-white text-black w-full px-6 py-6 print:px-0 print:py-0 border border-slate-400 print:border-none shadow-md mt-4 print:mt-0 space-y-4 ${
                   isVisibleInPreview ? 'block' : 'hidden'
                 } ${!isLastDoc ? 'sj-print-page-break' : ''}`}
                 style={{ fontFamily: 'Arial, Helvetica, sans-serif' }}
               >
-                <div className="flex flex-wrap items-center justify-between gap-2 pb-2 mb-2 border-b border-black text-[11px] text-black">
-                  <span className="font-bold uppercase">
-                    Lampiran List Item / Pallet Diambil ({pickedRows.length} Pallet)
-                  </span>
-                  <span>
-                    No. SJ: <strong>{targetRecord.noSuratJalan}</strong> &bull; Vendor:{' '}
-                    <strong>{targetRecord.namaVendorArmada || '-'}</strong> &bull; Nopol:{' '}
-                    <strong>{targetRecord.noPolisi}</strong>
-                  </span>
-                </div>
-                <table className="w-full border-collapse border border-black text-[10.5px] leading-tight">
-                  <thead>
-                    <tr>
-                      <th className="sj-ext-thead-cell border border-black bg-[#e5e7eb] px-1.5 py-1.5 text-center font-bold w-8">
-                        No
-                      </th>
-                      <th className="sj-ext-thead-cell border border-black bg-[#e5e7eb] px-2 py-1.5 text-center font-bold">
-                        No. Pallet
-                      </th>
-                      <th className="sj-ext-thead-cell border border-black bg-[#e5e7eb] px-2 py-1.5 text-left font-bold">
-                        Kode Item
-                      </th>
-                      <th className="sj-ext-thead-cell border border-black bg-[#e5e7eb] px-2 py-1.5 text-left font-bold">
-                        Nama Barang
-                      </th>
-                      <th className="sj-ext-thead-cell border border-black bg-[#e5e7eb] px-2 py-1.5 text-center font-bold">
-                        Bin
-                      </th>
-                      <th className="sj-ext-thead-cell border border-black bg-[#e5e7eb] px-2 py-1.5 text-center font-bold">
-                        No. Batch
-                      </th>
-                      <th className="sj-ext-thead-cell border border-black bg-[#e5e7eb] px-2 py-1.5 text-center font-bold">
-                        Range Box
-                      </th>
-                      <th className="sj-ext-thead-cell border border-black bg-[#e5e7eb] px-2 py-1.5 text-center font-bold">
-                        Qty
-                      </th>
-                      <th className="sj-ext-thead-cell border border-black bg-[#e5e7eb] px-2 py-1.5 text-center font-bold">
-                        Kg
-                      </th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {pickedRows.map((row, idx) => (
-                      <tr key={`${row.noPallet}-${row.kodeItem}-${idx}`}>
-                        <td className="border border-black px-1.5 py-1 text-center tabular-nums">
-                          {idx + 1}
-                        </td>
-                        <td className="border border-black px-2 py-1 text-center font-bold">
-                          {row.noPallet}
-                        </td>
-                        <td className="border border-black px-2 py-1 text-left">
-                          {row.kodeItem}
-                        </td>
-                        <td className="border border-black px-2 py-1 text-left">
-                          {row.namaBarang}
-                        </td>
-                        <td className="border border-black px-2 py-1 text-center">
-                          {row.lokasiBin}
-                        </td>
-                        <td className="border border-black px-2 py-1 text-center">
-                          {row.batchEntries.length > 1 ? (
-                            <div className="space-y-0.5">
-                              {row.batchEntries.map((b, bIdx) => (
-                                <div key={bIdx}>{b.noBatch || '-'}</div>
-                              ))}
-                            </div>
-                          ) : (
-                            row.noBatch
-                          )}
-                        </td>
-                        <td className="border border-black px-2 py-1 text-center">
-                          {row.batchEntries.length > 1 ? (
-                            <div className="space-y-0.5">
-                              {row.batchEntries.map((b, bIdx) => {
-                                const s = (b.boxAwal || '').trim();
-                                const e = (b.boxAkhir || '').trim();
-                                return (
-                                  <div key={bIdx}>
-                                    {s && e ? `${s} - ${e}` : s || e || '-'}
-                                  </div>
-                                );
-                              })}
-                            </div>
-                          ) : (
-                            row.rangeBox
-                          )}
-                        </td>
-                        <td className="border border-black px-2 py-1 text-center font-bold tabular-nums">
-                          {row.qtyBox}
-                        </td>
-                        <td className="border border-black px-2 py-1 text-center tabular-nums">
-                          {row.beratKg.toLocaleString('id-ID')}
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-
-                {/* QR Penerimaan & Alokasi Multi-Bin di bagian bawah List Pallet */}
-                <div className="sj-avoid-break mt-2 pt-2 border-t border-black flex items-center justify-between gap-3 text-black">
-                  <div className="space-y-0.5 text-[10px]">
-                    <div className="font-bold uppercase">
-                      QR Penerimaan &amp; Alokasi Bin Gudang Tujuan ({targetRecord.noSuratJalan})
+                {shouldShowProducts && (
+                  <div>
+                    <div className="flex flex-wrap items-center justify-between gap-2 pb-2 mb-2 border-b border-black text-[11px] text-black">
+                      <span className="font-bold uppercase">
+                        Lampiran List Produk Surat Jalan ({productRows.length} Item)
+                      </span>
+                      <span>
+                        No. SJ: <strong>{targetRecord.noSuratJalan}</strong> &bull; Vendor:{' '}
+                        <strong>{targetRecord.namaVendorArmada || '-'}</strong> &bull; Nopol:{' '}
+                        <strong>{targetRecord.noPolisi}</strong>
+                      </span>
                     </div>
-                    <div>
-                      Rute: <strong>{targetRecord.ruteDariNama}</strong> &rarr;{' '}
-                      <strong>{targetRecord.ruteTujuanKode || targetRecord.ruteTujuanNama}</strong> (
-                      {pickedRows.length} Pallet)
-                    </div>
-                    <div className="text-[9.5px]">
-                      Scan QR di samping oleh petugas penerima untuk mengalokasikan pallet ke 1 atau lebih nomor Bin tujuan.
-                    </div>
+                    <table className="w-full border-collapse border border-black text-[10.5px] leading-tight">
+                      <thead>
+                        <tr>
+                          <th className="sj-ext-thead-cell border border-black bg-[#e5e7eb] px-1.5 py-1.5 text-center font-bold w-8">
+                            No
+                          </th>
+                          <th className="sj-ext-thead-cell border border-black bg-[#e5e7eb] px-2 py-1.5 text-left font-bold">
+                            Kode Item
+                          </th>
+                          <th className="sj-ext-thead-cell border border-black bg-[#e5e7eb] px-2 py-1.5 text-left font-bold">
+                            Nama Barang
+                          </th>
+                          <th className="sj-ext-thead-cell border border-black bg-[#e5e7eb] px-2 py-1.5 text-left font-bold">
+                            Detail Barang
+                          </th>
+                          <th className="sj-ext-thead-cell border border-black bg-[#e5e7eb] px-2 py-1.5 text-center font-bold">
+                            No. Batch
+                          </th>
+                          <th className="sj-ext-thead-cell border border-black bg-[#e5e7eb] px-2 py-1.5 text-center font-bold">
+                            Jml Pallet
+                          </th>
+                          <th className="sj-ext-thead-cell border border-black bg-[#e5e7eb] px-2 py-1.5 text-center font-bold">
+                            Qty (Box)
+                          </th>
+                          <th className="sj-ext-thead-cell border border-black bg-[#e5e7eb] px-2 py-1.5 text-center font-bold">
+                            Berat (Kg)
+                          </th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {productRows.map((row, idx) => (
+                          <tr key={`ext-prod-${row.kodeItem}-${idx}`}>
+                            <td className="border border-black px-1.5 py-1 text-center tabular-nums">
+                              {idx + 1}
+                            </td>
+                            <td className="border border-black px-2 py-1 text-left font-mono">
+                              {row.kodeItem}
+                            </td>
+                            <td className="border border-black px-2 py-1 text-left font-semibold">
+                              {row.namaBarang}
+                            </td>
+                            <td className="border border-black px-2 py-1 text-left">
+                              {row.detailBarang}
+                            </td>
+                            <td className="border border-black px-2 py-1 text-center">
+                              {row.noBatchText}
+                            </td>
+                            <td className="border border-black px-2 py-1 text-center font-bold tabular-nums">
+                              {row.jumlahPallet}
+                            </td>
+                            <td className="border border-black px-2 py-1 text-center font-bold tabular-nums">
+                              {row.qtyBox}
+                            </td>
+                            <td className="border border-black px-2 py-1 text-center tabular-nums">
+                              {row.totalKg.toLocaleString('id-ID')}
+                            </td>
+                          </tr>
+                        ))}
+                        <tr className="font-bold bg-slate-50">
+                          <td colSpan={5} className="border border-black px-2 py-1 text-center">
+                            TOTAL PRODUK
+                          </td>
+                          <td className="border border-black px-2 py-1 text-center tabular-nums">
+                            {productRows.reduce((s, r) => s + r.jumlahPallet, 0)}
+                          </td>
+                          <td className="border border-black px-2 py-1 text-center tabular-nums">
+                            {targetRecord.grandTotalBox}
+                          </td>
+                          <td className="border border-black px-2 py-1 text-center tabular-nums">
+                            {targetRecord.grandTotalKg.toLocaleString('id-ID')}
+                          </td>
+                        </tr>
+                      </tbody>
+                    </table>
                   </div>
-                  <QrCodeRenderer
-                    value={buildSuratJalanReceiveUrl(targetRecord)}
-                    size={68}
-                    showLabel={false}
-                    className="!p-1 !border-black !rounded-none !shadow-none shrink-0"
-                  />
-                </div>
+                )}
+
+                {shouldShowPallets && (
+                  <div>
+                    <div className="flex flex-wrap items-center justify-between gap-2 pb-2 mb-2 border-b border-black text-[11px] text-black">
+                      <span className="font-bold uppercase">
+                        Lampiran List Item / Pallet Diambil ({pickedRows.length} Pallet)
+                      </span>
+                      <span>
+                        No. SJ: <strong>{targetRecord.noSuratJalan}</strong> &bull; Vendor:{' '}
+                        <strong>{targetRecord.namaVendorArmada || '-'}</strong> &bull; Nopol:{' '}
+                        <strong>{targetRecord.noPolisi}</strong>
+                      </span>
+                    </div>
+                    <table className="w-full border-collapse border border-black text-[10.5px] leading-tight">
+                      <thead>
+                        <tr>
+                          <th className="sj-ext-thead-cell border border-black bg-[#e5e7eb] px-1.5 py-1.5 text-center font-bold w-8">
+                            No
+                          </th>
+                          <th className="sj-ext-thead-cell border border-black bg-[#e5e7eb] px-2 py-1.5 text-center font-bold">
+                            No. Pallet
+                          </th>
+                          <th className="sj-ext-thead-cell border border-black bg-[#e5e7eb] px-2 py-1.5 text-left font-bold">
+                            Kode Item
+                          </th>
+                          <th className="sj-ext-thead-cell border border-black bg-[#e5e7eb] px-2 py-1.5 text-left font-bold">
+                            Nama Barang
+                          </th>
+                          <th className="sj-ext-thead-cell border border-black bg-[#e5e7eb] px-2 py-1.5 text-center font-bold">
+                            Bin
+                          </th>
+                          <th className="sj-ext-thead-cell border border-black bg-[#e5e7eb] px-2 py-1.5 text-center font-bold">
+                            No. Batch
+                          </th>
+                          <th className="sj-ext-thead-cell border border-black bg-[#e5e7eb] px-2 py-1.5 text-center font-bold">
+                            Range Box
+                          </th>
+                          <th className="sj-ext-thead-cell border border-black bg-[#e5e7eb] px-2 py-1.5 text-center font-bold">
+                            Qty
+                          </th>
+                          <th className="sj-ext-thead-cell border border-black bg-[#e5e7eb] px-2 py-1.5 text-center font-bold">
+                            Kg
+                          </th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {pickedRows.map((row, idx) => (
+                          <tr key={`${row.noPallet}-${row.kodeItem}-${idx}`}>
+                            <td className="border border-black px-1.5 py-1 text-center tabular-nums">
+                              {idx + 1}
+                            </td>
+                            <td className="border border-black px-2 py-1 text-center font-bold">
+                              {row.noPallet}
+                            </td>
+                            <td className="border border-black px-2 py-1 text-left">
+                              {row.kodeItem}
+                            </td>
+                            <td className="border border-black px-2 py-1 text-left">
+                              {row.namaBarang}
+                            </td>
+                            <td className="border border-black px-2 py-1 text-center">
+                              {row.lokasiBin}
+                            </td>
+                            <td className="border border-black px-2 py-1 text-center">
+                              {row.batchEntries.length > 1 ? (
+                                <div className="space-y-0.5">
+                                  {row.batchEntries.map((b, bIdx) => (
+                                    <div key={bIdx}>{b.noBatch || '-'}</div>
+                                  ))}
+                                </div>
+                              ) : (
+                                row.noBatch
+                              )}
+                            </td>
+                            <td className="border border-black px-2 py-1 text-center">
+                              {row.batchEntries.length > 1 ? (
+                                <div className="space-y-0.5">
+                                  {row.batchEntries.map((b, bIdx) => {
+                                    const s = (b.boxAwal || '').trim();
+                                    const e = (b.boxAkhir || '').trim();
+                                    return (
+                                      <div key={bIdx}>
+                                        {s && e ? `${s} - ${e}` : s || e || '-'}
+                                      </div>
+                                    );
+                                  })}
+                                </div>
+                              ) : (
+                                row.rangeBox
+                              )}
+                            </td>
+                            <td className="border border-black px-2 py-1 text-center font-bold tabular-nums">
+                              {row.qtyBox}
+                            </td>
+                            <td className="border border-black px-2 py-1 text-center tabular-nums">
+                              {row.beratKg.toLocaleString('id-ID')}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+
+                {/* QR Penerimaan & Alokasi Multi-Bin di bagian bawah Lampiran */}
+                {pickedRows.length > 0 && (
+                  <div className="sj-avoid-break mt-2 pt-2 border-t border-black flex items-center justify-between gap-3 text-black">
+                    <div className="space-y-0.5 text-[10px]">
+                      <div className="font-bold uppercase">
+                        QR Penerimaan &amp; Alokasi Bin Gudang Tujuan ({targetRecord.noSuratJalan})
+                      </div>
+                      <div>
+                        Rute: <strong>{targetRecord.ruteDariNama}</strong> &rarr;{' '}
+                        <strong>{targetRecord.ruteTujuanKode || targetRecord.ruteTujuanNama}</strong> (
+                        {pickedRows.length} Pallet)
+                      </div>
+                      <div className="text-[9.5px]">
+                        Scan QR di samping oleh petugas penerima untuk mengalokasikan pallet ke 1 atau lebih nomor Bin tujuan.
+                      </div>
+                    </div>
+                    <QrCodeRenderer
+                      value={buildSuratJalanReceiveUrl(targetRecord)}
+                      size={68}
+                      showLabel={false}
+                      className="!p-1 !border-black !rounded-none !shadow-none shrink-0"
+                    />
+                  </div>
+                )}
               </div>
             )}
           </React.Fragment>
@@ -2070,133 +2522,249 @@ export const SuratJalanPrintModal: React.FC<SuratJalanPrintModalProps> = ({
             </div>
           </div>
 
-          {/* 7. SAME-PAGE CONTINUATION: LIST ITEM / PALLET YANG DIAMBIL (1-2 SPASI DI BAWAH) */}
-          {pickedRows.length > 0 && (
-            <div className="mt-4 print:mt-3">
-              <div className="border border-black p-2 bg-white">
-                <div className="flex flex-wrap items-center justify-between gap-2 pb-1.5 mb-1.5 border-b border-black text-[10.5px] text-black">
-                  <span className="font-bold uppercase">
-                    List Item / Pallet yang Diambil ({pickedRows.length} Pallet)
-                  </span>
-                  <span>
-                    No. SJ: <strong>{targetRecord.noSuratJalan}</strong> &bull; Vendor:{' '}
-                    <strong>{targetRecord.namaVendorArmada || '-'}</strong> &bull; Driver:{' '}
-                    {targetRecord.namaDriver || '-'} ({targetRecord.noHpDriver || '-'})
-                  </span>
-                </div>
+          {/* 7. SAME-PAGE CONTINUATION: LIST PRODUK &/ATAU LIST PALLET (1-2 SPASI DI BAWAH) */}
+          {(shouldShowProducts || shouldShowPallets) && (
+            <div className="mt-4 print:mt-3 space-y-3">
+              {shouldShowProducts && (
+                <div className="border border-black p-2 bg-white">
+                  <div className="flex flex-wrap items-center justify-between gap-2 pb-1.5 mb-1.5 border-b border-black text-[10.5px] text-black">
+                    <span className="font-bold uppercase">
+                      List Produk Surat Jalan ({productRows.length} Item)
+                    </span>
+                    <span>
+                      No. SJ: <strong>{targetRecord.noSuratJalan}</strong> &bull; Vendor:{' '}
+                      <strong>{targetRecord.namaVendorArmada || '-'}</strong> &bull; Driver:{' '}
+                      {targetRecord.namaDriver || '-'} ({targetRecord.noHpDriver || '-'})
+                    </span>
+                  </div>
 
-                <table className="w-full border-collapse border border-black text-[10.5px] leading-tight">
-                  <thead>
-                    <tr>
-                      <th className="border border-black px-1.5 py-1 text-center font-bold w-8">
-                        No
-                      </th>
-                      <th className="border border-black px-2 py-1 text-center font-bold">
-                        No. Pallet
-                      </th>
-                      <th className="border border-black px-2 py-1 text-left font-bold">
-                        Kode Item
-                      </th>
-                      <th className="border border-black px-2 py-1 text-left font-bold">
-                        Nama Barang
-                      </th>
-                      <th className="border border-black px-2 py-1 text-center font-bold">
-                        Lokasi Bin
-                      </th>
-                      <th className="border border-black px-2 py-1 text-center font-bold">
-                        No. Batch
-                      </th>
-                      <th className="border border-black px-2 py-1 text-center font-bold">
-                        Range Box
-                      </th>
-                      <th className="border border-black px-2 py-1 text-center font-bold">
-                        Qty (Box)
-                      </th>
-                      <th className="border border-black px-2 py-1 text-center font-bold">
-                        Berat (Kg)
-                      </th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {pickedRows.map((row, idx) => (
-                      <tr key={`${row.noPallet}-${row.kodeItem}-${idx}`}>
-                        <td className="border border-black px-1.5 py-1 text-center">
-                          {idx + 1}
-                        </td>
-                        <td className="border border-black px-2 py-1 text-center font-bold">
-                          {row.noPallet}
-                        </td>
-                        <td className="border border-black px-2 py-1 text-left">
-                          {row.kodeItem}
-                        </td>
-                        <td className="border border-black px-2 py-1 text-left">
-                          {row.namaBarang}
-                        </td>
-                        <td className="border border-black px-2 py-1 text-center">
-                          {row.lokasiBin}
-                        </td>
-                        <td className="border border-black px-2 py-1 text-center">
-                          {row.batchEntries.length > 1 ? (
-                            <div className="space-y-0.5">
-                              {row.batchEntries.map((b, bIdx) => (
-                                <div key={bIdx}>{b.noBatch || '-'}</div>
-                              ))}
-                            </div>
-                          ) : (
-                            row.noBatch
-                          )}
-                        </td>
-                        <td className="border border-black px-2 py-1 text-center">
-                          {row.batchEntries.length > 1 ? (
-                            <div className="space-y-0.5">
-                              {row.batchEntries.map((b, bIdx) => {
-                                const s = (b.boxAwal || '').trim();
-                                const e = (b.boxAkhir || '').trim();
-                                return (
-                                  <div key={bIdx}>
-                                    {s && e ? `${s} - ${e}` : s || e || '-'}
-                                  </div>
-                                );
-                              })}
-                            </div>
-                          ) : (
-                            row.rangeBox
-                          )}
-                        </td>
-                        <td className="border border-black px-2 py-1 text-center font-bold">
-                          {row.qtyBox}
+                  <table className="w-full border-collapse border border-black text-[10.5px] leading-tight">
+                    <thead>
+                      <tr>
+                        <th className="border border-black px-1.5 py-1 text-center font-bold w-8">
+                          No
+                        </th>
+                        <th className="border border-black px-2 py-1 text-left font-bold">
+                          Kode Item
+                        </th>
+                        <th className="border border-black px-2 py-1 text-left font-bold">
+                          Nama Barang
+                        </th>
+                        <th className="border border-black px-2 py-1 text-left font-bold">
+                          Detail Barang
+                        </th>
+                        <th className="border border-black px-2 py-1 text-center font-bold">
+                          No. Batch
+                        </th>
+                        <th className="border border-black px-2 py-1 text-center font-bold">
+                          Jml Pallet
+                        </th>
+                        <th className="border border-black px-2 py-1 text-center font-bold">
+                          Qty (Box)
+                        </th>
+                        <th className="border border-black px-2 py-1 text-center font-bold">
+                          Berat (Kg)
+                        </th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {productRows.map((row, idx) => (
+                        <tr key={`int-prod-${row.kodeItem}-${idx}`}>
+                          <td className="border border-black px-1.5 py-1 text-center">
+                            {idx + 1}
+                          </td>
+                          <td className="border border-black px-2 py-1 text-left font-mono">
+                            {row.kodeItem}
+                          </td>
+                          <td className="border border-black px-2 py-1 text-left font-semibold">
+                            {row.namaBarang}
+                          </td>
+                          <td className="border border-black px-2 py-1 text-left">
+                            {row.detailBarang}
+                          </td>
+                          <td className="border border-black px-2 py-1 text-center">
+                            {row.noBatchText}
+                          </td>
+                          <td className="border border-black px-2 py-1 text-center font-bold">
+                            {row.jumlahPallet}
+                          </td>
+                          <td className="border border-black px-2 py-1 text-center font-bold">
+                            {row.qtyBox}
+                          </td>
+                          <td className="border border-black px-2 py-1 text-center">
+                            {row.totalKg.toLocaleString('id-ID')}
+                          </td>
+                        </tr>
+                      ))}
+                      <tr className="font-bold">
+                        <td colSpan={5} className="border border-black px-2 py-1 text-center">
+                          TOTAL PRODUK
                         </td>
                         <td className="border border-black px-2 py-1 text-center">
-                          {row.beratKg.toLocaleString('id-ID')}
+                          {productRows.reduce((s, r) => s + r.jumlahPallet, 0)}
+                        </td>
+                        <td className="border border-black px-2 py-1 text-center">
+                          {targetRecord.grandTotalBox}
+                        </td>
+                        <td className="border border-black px-2 py-1 text-center">
+                          {targetRecord.grandTotalKg.toLocaleString('id-ID')}
                         </td>
                       </tr>
-                    ))}
-                  </tbody>
-                </table>
+                    </tbody>
+                  </table>
 
-                {/* QR Penerimaan & Alokasi Multi-Bin di bagian bawah List Pallet */}
-                <div className="sj-avoid-break mt-2 pt-2 border-t border-black flex items-center justify-between gap-3 text-black">
-                  <div className="space-y-0.5 text-[10px]">
-                    <div className="font-bold uppercase">
-                      QR Penerimaan &amp; Alokasi Bin Gudang Tujuan ({targetRecord.noSuratJalan})
+                  {!shouldShowPallets && pickedRows.length > 0 && (
+                    <div className="sj-avoid-break mt-2 pt-2 border-t border-black flex items-center justify-between gap-3 text-black">
+                      <div className="space-y-0.5 text-[10px]">
+                        <div className="font-bold uppercase">
+                          QR Penerimaan &amp; Alokasi Bin Gudang Tujuan ({targetRecord.noSuratJalan})
+                        </div>
+                        <div>
+                          Rute: <strong>{targetRecord.ruteDariNama}</strong> &rarr;{' '}
+                          <strong>{targetRecord.ruteTujuanKode || targetRecord.ruteTujuanNama}</strong> (
+                          {pickedRows.length} Pallet)
+                        </div>
+                        <div className="text-[9.5px]">
+                          Scan QR di samping oleh petugas penerima untuk mengalokasikan pallet ke 1 atau lebih nomor Bin tujuan.
+                        </div>
+                      </div>
+                      <QrCodeRenderer
+                        value={buildSuratJalanReceiveUrl(targetRecord)}
+                        size={68}
+                        showLabel={false}
+                        className="!p-1 !border-black !rounded-none !shadow-none shrink-0"
+                      />
                     </div>
-                    <div>
-                      Rute: <strong>{targetRecord.ruteDariNama}</strong> &rarr;{' '}
-                      <strong>{targetRecord.ruteTujuanKode || targetRecord.ruteTujuanNama}</strong> (
-                      {pickedRows.length} Pallet)
-                    </div>
-                    <div className="text-[9.5px]">
-                      Scan QR di samping oleh petugas penerima untuk mengalokasikan pallet ke 1 atau lebih nomor Bin tujuan.
-                    </div>
-                  </div>
-                  <QrCodeRenderer
-                    value={buildSuratJalanReceiveUrl(targetRecord)}
-                    size={68}
-                    showLabel={false}
-                    className="!p-1 !border-black !rounded-none !shadow-none shrink-0"
-                  />
+                  )}
                 </div>
-              </div>
+              )}
+
+              {shouldShowPallets && (
+                <div className="border border-black p-2 bg-white">
+                  <div className="flex flex-wrap items-center justify-between gap-2 pb-1.5 mb-1.5 border-b border-black text-[10.5px] text-black">
+                    <span className="font-bold uppercase">
+                      List Item / Pallet yang Diambil ({pickedRows.length} Pallet)
+                    </span>
+                    <span>
+                      No. SJ: <strong>{targetRecord.noSuratJalan}</strong> &bull; Vendor:{' '}
+                      <strong>{targetRecord.namaVendorArmada || '-'}</strong> &bull; Driver:{' '}
+                      {targetRecord.namaDriver || '-'} ({targetRecord.noHpDriver || '-'})
+                    </span>
+                  </div>
+
+                  <table className="w-full border-collapse border border-black text-[10.5px] leading-tight">
+                    <thead>
+                      <tr>
+                        <th className="border border-black px-1.5 py-1 text-center font-bold w-8">
+                          No
+                        </th>
+                        <th className="border border-black px-2 py-1 text-center font-bold">
+                          No. Pallet
+                        </th>
+                        <th className="border border-black px-2 py-1 text-left font-bold">
+                          Kode Item
+                        </th>
+                        <th className="border border-black px-2 py-1 text-left font-bold">
+                          Nama Barang
+                        </th>
+                        <th className="border border-black px-2 py-1 text-center font-bold">
+                          Lokasi Bin
+                        </th>
+                        <th className="border border-black px-2 py-1 text-center font-bold">
+                          No. Batch
+                        </th>
+                        <th className="border border-black px-2 py-1 text-center font-bold">
+                          Range Box
+                        </th>
+                        <th className="border border-black px-2 py-1 text-center font-bold">
+                          Qty (Box)
+                        </th>
+                        <th className="border border-black px-2 py-1 text-center font-bold">
+                          Berat (Kg)
+                        </th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {pickedRows.map((row, idx) => (
+                        <tr key={`${row.noPallet}-${row.kodeItem}-${idx}`}>
+                          <td className="border border-black px-1.5 py-1 text-center">
+                            {idx + 1}
+                          </td>
+                          <td className="border border-black px-2 py-1 text-center font-bold">
+                            {row.noPallet}
+                          </td>
+                          <td className="border border-black px-2 py-1 text-left">
+                            {row.kodeItem}
+                          </td>
+                          <td className="border border-black px-2 py-1 text-left">
+                            {row.namaBarang}
+                          </td>
+                          <td className="border border-black px-2 py-1 text-center">
+                            {row.lokasiBin}
+                          </td>
+                          <td className="border border-black px-2 py-1 text-center">
+                            {row.batchEntries.length > 1 ? (
+                              <div className="space-y-0.5">
+                                {row.batchEntries.map((b, bIdx) => (
+                                  <div key={bIdx}>{b.noBatch || '-'}</div>
+                                ))}
+                              </div>
+                            ) : (
+                              row.noBatch
+                            )}
+                          </td>
+                          <td className="border border-black px-2 py-1 text-center">
+                            {row.batchEntries.length > 1 ? (
+                              <div className="space-y-0.5">
+                                {row.batchEntries.map((b, bIdx) => {
+                                  const s = (b.boxAwal || '').trim();
+                                  const e = (b.boxAkhir || '').trim();
+                                  return (
+                                    <div key={bIdx}>
+                                      {s && e ? `${s} - ${e}` : s || e || '-'}
+                                    </div>
+                                  );
+                                })}
+                              </div>
+                            ) : (
+                              row.rangeBox
+                            )}
+                          </td>
+                          <td className="border border-black px-2 py-1 text-center font-bold">
+                            {row.qtyBox}
+                          </td>
+                          <td className="border border-black px-2 py-1 text-center">
+                            {row.beratKg.toLocaleString('id-ID')}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+
+                  {/* QR Penerimaan & Alokasi Multi-Bin di bagian bawah List Pallet */}
+                  <div className="sj-avoid-break mt-2 pt-2 border-t border-black flex items-center justify-between gap-3 text-black">
+                    <div className="space-y-0.5 text-[10px]">
+                      <div className="font-bold uppercase">
+                        QR Penerimaan &amp; Alokasi Bin Gudang Tujuan ({targetRecord.noSuratJalan})
+                      </div>
+                      <div>
+                        Rute: <strong>{targetRecord.ruteDariNama}</strong> &rarr;{' '}
+                        <strong>{targetRecord.ruteTujuanKode || targetRecord.ruteTujuanNama}</strong> (
+                        {pickedRows.length} Pallet)
+                      </div>
+                      <div className="text-[9.5px]">
+                        Scan QR di samping oleh petugas penerima untuk mengalokasikan pallet ke 1 atau lebih nomor Bin tujuan.
+                      </div>
+                    </div>
+                    <QrCodeRenderer
+                      value={buildSuratJalanReceiveUrl(targetRecord)}
+                      size={68}
+                      showLabel={false}
+                      className="!p-1 !border-black !rounded-none !shadow-none shrink-0"
+                    />
+                  </div>
+                </div>
+              )}
             </div>
           )}
         </div>
@@ -2394,18 +2962,39 @@ export const SuratJalanPrintModal: React.FC<SuratJalanPrintModalProps> = ({
                 </div>
               </div>
 
-              {printModel === 'external' &&
-                docsList.some((d) => buildPickedRowsForRecord(d, palletRecords).length > 0) && (
-                  <label className="inline-flex items-center gap-2 text-[11px] font-semibold text-slate-700 dark:text-slate-300 cursor-pointer select-none">
+              <div className="flex flex-wrap items-center gap-3">
+                {docsList.some(
+                  (d) =>
+                    d.itemsSummary.length > 0 ||
+                    buildPickedRowsForRecord(d, palletRecords).length > 0
+                ) && (
+                  <label className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-slate-700 dark:text-slate-300 cursor-pointer select-none px-2.5 py-1 rounded-lg bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700">
                     <input
                       type="checkbox"
-                      checked={includePalletAppendixExternal}
-                      onChange={(e) => setIncludePalletAppendixExternal(e.target.checked)}
+                      checked={includeProductList}
+                      onChange={(e) => setIncludeProductList(e.target.checked)}
                       className="rounded border-slate-300 text-blue-600 focus:ring-blue-500"
                     />
-                    <span>Sertakan Lampiran List Pallet (Halaman 2)</span>
+                    <span>Cetak List Produk (Rekap Barang)</span>
                   </label>
                 )}
+
+                {docsList.some((d) => buildPickedRowsForRecord(d, palletRecords).length > 0) && (
+                  <label className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-slate-700 dark:text-slate-300 cursor-pointer select-none px-2.5 py-1 rounded-lg bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700">
+                    <input
+                      type="checkbox"
+                      checked={includePalletList}
+                      onChange={(e) => setIncludePalletList(e.target.checked)}
+                      className="rounded border-slate-300 text-blue-600 focus:ring-blue-500"
+                    />
+                    <span>
+                      {printModel === 'external'
+                        ? 'Cetak List Pallet (Halaman 2)'
+                        : 'Cetak List Pallet'}
+                    </span>
+                  </label>
+                )}
+              </div>
             </div>
           </div>
 

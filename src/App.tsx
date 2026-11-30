@@ -2232,6 +2232,37 @@ export default function App() {
     });
   };
 
+  const handlePlotPendingPalletsBatch = async (recordsToPlot: PalletRecord[], targetBin: string) => {
+    const cleanBin = targetBin.trim().toUpperCase();
+    if (!cleanBin || cleanBin === 'BELUM PLOT' || recordsToPlot.length === 0) return;
+    const nowIso = new Date().toISOString();
+    const stampedRecords: PalletRecord[] = recordsToPlot.map((record) => ({
+      ...record,
+      lokasiBin: cleanBin,
+      pendingBinPlot: false,
+      binOrder: undefined,
+      updatedAt: nowIso,
+      lastUpdateAction: `Plot ke Bin ${cleanBin}`
+    }));
+    const stampedMap = new Map(stampedRecords.map((r) => [r.id, r]));
+
+    setRecords((prev) => prev.map((r) => stampedMap.get(r.id) || r));
+    setCurrentBatch((prev) => {
+      if (!prev) return prev;
+      const hasMatch = prev.items.some((i) => stampedMap.has(i.id));
+      if (!hasMatch) return prev;
+      const nextItems = prev.items.map((i) => stampedMap.get(i.id) || i);
+      return {
+        ...prev,
+        items: nextItems,
+        totalQty: nextItems.reduce((sum, i) => sum + (Number(i.qtyPallet) || 0), 0)
+      };
+    });
+
+    await Promise.all(stampedRecords.map((r) => updatePalletRecord(r)));
+    setLocalMutationVersion((v) => v + 1);
+  };
+
   const handleAllocateSuratJalanPalletsToBins = async ({
     suratJalan,
     allocations,
@@ -3352,6 +3383,7 @@ export default function App() {
                 handleOpenBinDetail(binCode);
               }}
               onPlotPendingPallet={handlePlotPendingPallet}
+              onPlotPendingPalletsBatch={handlePlotPendingPalletsBatch}
             />
           )}
 
@@ -3596,6 +3628,7 @@ export default function App() {
         onProcessOutbound={handleProcessOutbound}
         onRestoreOutbound={handleRestoreOutbound}
         onPlotPendingPallet={handlePlotPendingPallet}
+        onPlotPendingPalletsBatch={handlePlotPendingPalletsBatch}
         onUpdateMasterWarehouse={handleUpdateMasterWarehouse}
         onPrintManifest={(binCode: string) => {
           setIsBinModalOpen(false);
