@@ -1,37 +1,71 @@
 import React, { useState } from 'react';
-import { PalletRecord } from '../types/warehouse';
-import { Barcode, Search, X, MapPin, CheckCircle2, AlertCircle, Box, Layers, Tag } from 'lucide-react';
+import { PalletRecord, SuratJalanRecord } from '../types/warehouse';
+import { Barcode, Search, X, MapPin, CheckCircle2, AlertCircle, Box, Layers, Tag, QrCode, Truck } from 'lucide-react';
 import { BarcodeRenderer } from './BarcodeRenderer';
 
 interface BarcodeScannerModalProps {
   records: PalletRecord[];
+  suratJalanHistory?: SuratJalanRecord[];
   isOpen: boolean;
   onClose: () => void;
   onOpenBinDetail?: (binCode: string) => void;
   onSelectBinManifest?: (binCode: string) => void;
+  onOpenSuratJalanReceive?: (sj: SuratJalanRecord) => void;
   onProcessOutbound?: (palletIds: string[], destination: string, petugas?: string) => Promise<void> | void;
 }
 
 export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({
   records,
+  suratJalanHistory = [],
   isOpen,
   onClose,
   onOpenBinDetail,
   onSelectBinManifest,
+  onOpenSuratJalanReceive,
   onProcessOutbound
 }) => {
   const [query, setQuery] = useState('');
   const [foundBarcodeRecord, setFoundBarcodeRecord] = useState<PalletRecord | null>(null);
   const [foundBinItems, setFoundBinItems] = useState<{ binCode: string; items: PalletRecord[] } | null>(null);
+  const [foundSuratJalan, setFoundSuratJalan] = useState<SuratJalanRecord | null>(null);
   const [hasSearched, setHasSearched] = useState(false);
 
   if (!isOpen) return null;
 
   const handleSearch = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!query.trim()) return;
+    const rawTrimmed = query.trim();
+    if (!rawTrimmed) return;
 
-    let cleanQuery = query.trim().toUpperCase();
+    // 0. Check if query is a Surat Jalan QR URL (?sj_receive=... / ?sj_no=...) or exact No. Surat Jalan
+    let sjIdMatch = '';
+    let sjNoMatch = '';
+    if (/sj_receive=|sj_no=/i.test(rawTrimmed)) {
+      try {
+        const searchStr = rawTrimmed.includes('?')
+          ? rawTrimmed.slice(rawTrimmed.indexOf('?'))
+          : `?${rawTrimmed}`;
+        const params = new URLSearchParams(searchStr);
+        sjIdMatch = (params.get('sj_receive') || '').trim();
+        sjNoMatch = (params.get('sj_no') || '').trim();
+      } catch {}
+    }
+
+    const matchedSj = suratJalanHistory.find((sj) => {
+      if (sjIdMatch && sj.id === sjIdMatch) return true;
+      if (sjNoMatch && sj.noSuratJalan.toLowerCase() === sjNoMatch.toLowerCase()) return true;
+      return sj.noSuratJalan.toLowerCase() === rawTrimmed.toLowerCase();
+    });
+
+    if (matchedSj) {
+      setFoundSuratJalan(matchedSj);
+      setFoundBinItems(null);
+      setFoundBarcodeRecord(null);
+      setHasSearched(true);
+      return;
+    }
+
+    let cleanQuery = rawTrimmed.toUpperCase();
 
     // If query is a URL with ?bin=...
     if (cleanQuery.includes('BIN=')) {
@@ -49,6 +83,7 @@ export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({
     if (matchingBinItems.length > 0) {
       setFoundBinItems({ binCode: cleanQuery, items: matchingBinItems });
       setFoundBarcodeRecord(null);
+      setFoundSuratJalan(null);
       setHasSearched(true);
       return;
     }
@@ -64,12 +99,14 @@ export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({
     if (matchBarcode) {
       setFoundBarcodeRecord(matchBarcode);
       setFoundBinItems(null);
+      setFoundSuratJalan(null);
       setHasSearched(true);
       return;
     }
 
     setFoundBarcodeRecord(null);
     setFoundBinItems(null);
+    setFoundSuratJalan(null);
     setHasSearched(true);
   };
 
@@ -255,14 +292,60 @@ export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({
               </div>
             )}
 
-            {!foundBinItems && !foundBarcodeRecord && (
+            {/* If matches Surat Jalan QR or No. SJ */}
+            {foundSuratJalan && (
+              <div className="p-4 rounded-xl bg-indigo-50 dark:bg-indigo-950/40 border border-indigo-300 dark:border-indigo-800 text-xs space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 text-indigo-900 dark:text-indigo-200 font-bold">
+                    <QrCode className="w-4 h-4 text-indigo-600" />
+                    <span>QR Surat Jalan Ditemukan: {foundSuratJalan.noSuratJalan}</span>
+                  </div>
+                  {onOpenSuratJalanReceive && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onClose();
+                        onOpenSuratJalanReceive(foundSuratJalan);
+                      }}
+                      className="px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-[11px] font-bold transition-colors cursor-pointer"
+                    >
+                      Alokasi Bin Penerima →
+                    </button>
+                  )}
+                </div>
+
+                <div className="bg-white dark:bg-slate-900 p-3 rounded-lg border border-indigo-200 dark:border-indigo-900 space-y-1.5">
+                  <div className="flex items-center justify-between">
+                    <span className="text-slate-500">Rute:</span>
+                    <span className="font-bold text-slate-900 dark:text-white">
+                      {foundSuratJalan.ruteDariNama} →{' '}
+                      {foundSuratJalan.ruteTujuanKode || foundSuratJalan.ruteTujuanNama}
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between">
+                    <span className="text-slate-500">Armada / Nopol:</span>
+                    <span className="font-semibold">
+                      {foundSuratJalan.namaVendorArmada || '-'} ({foundSuratJalan.noPolisi || '-'})
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between">
+                    <span className="text-slate-500">Total Muatan:</span>
+                    <span className="font-mono font-bold">
+                      {foundSuratJalan.palletIds?.length || 0} Pallet · {foundSuratJalan.grandTotalBox} Box
+                    </span>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {!foundBinItems && !foundBarcodeRecord && !foundSuratJalan && (
               <div className="p-4 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-800 text-xs text-center">
                 <AlertCircle className="w-5 h-5 text-amber-600 mx-auto mb-1" />
                 <span className="font-semibold text-amber-900 dark:text-amber-200 block">
                   Data tidak ditemukan
                 </span>
                 <span className="text-amber-700 dark:text-amber-300 text-[11px]">
-                  Tidak ada pallet atau lokasi bin yang cocok dengan &quot;{query}&quot;.
+                  Tidak ada pallet, lokasi bin, atau Surat Jalan yang cocok dengan &quot;{query}&quot;.
                 </span>
               </div>
             )}

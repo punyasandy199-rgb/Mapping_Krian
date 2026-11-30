@@ -227,7 +227,8 @@ export const OUTBOUND_DESTINATIONS = [
   'SJA Semarang',
   'Gd Krian',
   'Gd 137',
-  'SJA 3'
+  'SJA 3',
+  'Gd Mergonoto Land'
 ] as const;
 
 export type OutboundDestination = typeof OUTBOUND_DESTINATIONS[number];
@@ -333,6 +334,15 @@ export const DEFAULT_MASTER_ROUTES: MasterRoute[] = [
     kodeLokasi: 'SJA 3',
     namaLokasi: 'PT. SANTOS JAYA ABADI - GUDANG SJA 3 (SUKODONO)',
     alamat: 'Jl. Raya Panjunan No.KM 3, Panjunan, Kec. Sukodono, Kabupaten Sidoarjo, Jawa Timur 61258',
+    tipe: 'KEDUA',
+    tarifDefault: 0,
+    ppnPersen: 0
+  },
+  {
+    id: 'route-mergonoto-land',
+    kodeLokasi: 'Gd Mergonoto Land',
+    namaLokasi: 'PT. SANTOS JAYA ABADI - GUDANG MERGONOTO LAND',
+    alamat: 'Gudang Mergonoto Land, Sidoarjo, Jawa Timur',
     tipe: 'KEDUA',
     tarifDefault: 0,
     ppnPersen: 0
@@ -593,7 +603,7 @@ export function getWarehouseRackSlots(warehouse?: MasterWarehouse | null): Wareh
 }
 
 export function isPalletPendingBinPlot(
-  record?: Pick<PalletRecord, 'lokasiBin' | 'pendingBinPlot'> | null
+  record?: Partial<Pick<PalletRecord, 'lokasiBin' | 'pendingBinPlot'>> | null
 ): boolean {
   if (!record) return false;
   return Boolean(record.pendingBinPlot) || (record.lokasiBin || '').trim().toUpperCase() === 'BELUM PLOT';
@@ -659,7 +669,7 @@ export function resolveWarehouseForBin(
   if (!upperBin || upperBin === 'BELUM PLOT') {
     return fallback || warehouses[0] || DEFAULT_MASTER_WAREHOUSES[0];
   }
-  const prefix = upperBin.split('.')[0];
+  const prefix = upperBin.split(/[.\s-]+/)[0];
   if (prefix) {
     const matched = warehouses.find((w) => {
       const l = (w.rackLeftPrefix || '').trim().toUpperCase();
@@ -668,7 +678,64 @@ export function resolveWarehouseForBin(
     });
     if (matched) return matched;
   }
+  if (/^(S3|SJA\s*3)/i.test(upperBin)) {
+    const sja3 = warehouses.find((w) => w.locationGroup === 'SJA 3');
+    if (sja3) return sja3;
+  }
+  if (/^137/i.test(upperBin)) {
+    const gd137 = warehouses.find((w) => w.locationGroup === 'Gd. 137');
+    if (gd137) return gd137;
+  }
   return fallback || warehouses[0] || DEFAULT_MASTER_WAREHOUSES[0];
+}
+
+export function resolveBinWarehouseDisplayLabel(
+  binCode: string,
+  warehouses: MasterWarehouse[] = DEFAULT_MASTER_WAREHOUSES,
+  binRecords: Pick<PalletRecord, 'lokasiBin' | 'lokasiGudang'>[] = [],
+  fallbackWarehouse?: MasterWarehouse | null
+): string {
+  const upperBin = (binCode || '').trim().toUpperCase();
+  const prefix = upperBin.split(/[.\s-]+/)[0];
+
+  if (prefix) {
+    const matchedByPrefix = warehouses.find((w) => {
+      const l = (w.rackLeftPrefix || '').trim().toUpperCase();
+      const r = (w.rackRightPrefix || '').trim().toUpperCase();
+      return l === prefix || r === prefix;
+    });
+    if (matchedByPrefix) {
+      return `${matchedByPrefix.namaGudang.toUpperCase()} · ${matchedByPrefix.locationGroup.toUpperCase()}`;
+    }
+  }
+
+  const recordWithWh = binRecords.find(
+    (r) =>
+      Boolean(r.lokasiGudang && r.lokasiGudang.trim()) &&
+      (!upperBin || (r.lokasiBin || '').trim().toUpperCase() === upperBin)
+  ) || binRecords.find((r) => Boolean(r.lokasiGudang && r.lokasiGudang.trim()));
+
+  if (recordWithWh?.lokasiGudang) {
+    const canonical = mapGroupToCanonicalWarehouse(recordWithWh.lokasiGudang);
+    const matchedWh = warehouses.find(
+      (w) =>
+        mapGroupToCanonicalWarehouse(w.locationGroup).toLowerCase() ===
+        canonical.toLowerCase()
+    );
+    if (matchedWh) {
+      return `${matchedWh.namaGudang.toUpperCase()} · ${matchedWh.locationGroup.toUpperCase()}`;
+    }
+    return canonical.toUpperCase();
+  }
+
+  if (fallbackWarehouse) {
+    return `${fallbackWarehouse.namaGudang.toUpperCase()} · ${fallbackWarehouse.locationGroup.toUpperCase()}`;
+  }
+
+  if (/^(S3|SJA\s*3)/i.test(upperBin)) return 'GUDANG SJA 3 · SJA 3';
+  if (/^137/i.test(upperBin)) return 'GD. 137';
+  if (upperBin.startsWith('6')) return 'GUDANG 06 · GD. KRIAN';
+  return 'GUDANG 05 · GD. KRIAN';
 }
 
 export function mapGroupToCanonicalWarehouse(group?: string): string {
@@ -710,7 +777,8 @@ export function isSukodonoDestination(destination?: string): boolean {
 }
 
 export function computePalletStockStatus(
-  record: Pick<PalletRecord, 'status' | 'tujuanPengambilan'>,
+  record: Pick<PalletRecord, 'status' | 'tujuanPengambilan'> &
+    Partial<Pick<PalletRecord, 'operHistory' | 'lokasiBin' | 'pendingBinPlot'>>,
   sj?: { ruteTujuanKode?: string; ruteTujuanNama?: string } | null
 ): 'Ada' | 'Habis' {
   const dest = (
@@ -719,6 +787,15 @@ export function computePalletStockStatus(
     record.tujuanPengambilan ||
     ''
   ).trim();
+
+  const wasReceivedInBin =
+    record.status === 'IN' &&
+    !isPalletPendingBinPlot(record) &&
+    (record.operHistory || []).some((op) => Boolean(op.binBaru));
+
+  if (wasReceivedInBin) {
+    return 'Ada';
+  }
 
   if (record.status !== 'OUT' && !sj) {
     return 'Ada';

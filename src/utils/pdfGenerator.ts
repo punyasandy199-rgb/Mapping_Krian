@@ -1,6 +1,10 @@
 import { jsPDF } from 'jspdf';
 import QRCode from 'qrcode';
-import { PalletRecord } from '../types/warehouse';
+import {
+  PalletRecord,
+  DEFAULT_MASTER_WAREHOUSES,
+  resolveBinWarehouseDisplayLabel
+} from '../types/warehouse';
 import { encodeCode128B } from './code128';
 import { sortBinRecordsByLoadingOrder } from './binSorting';
 import {
@@ -8,6 +12,16 @@ import {
   formatPalletBoxRanges,
   getPalletBatches
 } from './batchCalculator';
+
+function resolveThermalWarehouseHeading(record: PalletRecord): string {
+  const fullLabel = resolveBinWarehouseDisplayLabel(
+    record.lokasiBin || '',
+    DEFAULT_MASTER_WAREHOUSES,
+    [record]
+  );
+  const shortWh = fullLabel.split('·')[0].trim();
+  return shortWh ? `LOKASI BIN ${shortWh}` : 'LOKASI BIN GUDANG';
+}
 
 /**
  * Generates and downloads a thermal label PDF (100mm x 150mm) for one or multiple pallet records.
@@ -215,7 +229,7 @@ async function renderSingleLabelOnDoc(doc: jsPDF, record: PalletRecord): Promise
   doc.setFontSize(7.5);
   doc.setFont('helvetica', 'bold');
   doc.setTextColor(51, 65, 85);
-  doc.text('LOKASI BIN GUDANG 5', 34, 26, { align: 'center' });
+  doc.text(resolveThermalWarehouseHeading(record), 34, 26, { align: 'center' });
 
   doc.setFontSize(22);
   doc.setFont('helvetica', 'bold');
@@ -443,7 +457,7 @@ export async function generateBinManifestPdfDoc(
   );
   const resolvedWhLabel =
     warehouseLabel?.trim().toUpperCase() ||
-    (targetBin.startsWith('6') ? 'GUDANG 06' : 'GUDANG 05');
+    resolveBinWarehouseDisplayLabel(targetBin, DEFAULT_MASTER_WAREHOUSES, binOnlyRecords);
 
   // Separate active records from picked (OUT) records
   const activeRecords: PalletRecord[] = [];
@@ -487,22 +501,23 @@ export async function generateBinManifestPdfDoc(
   doc.setLineWidth(0.8);
   doc.roundedRect(margin, margin, contentWidth, headerHeight, 1.5, 1.5, 'FD');
 
-  // Top right: Warehouse badge (large & bold)
-  const badgeWidth = 32;
-  const badgeX = pageWidth - margin - badgeWidth - 3; // 210 - 8 - 32 - 3 = 167
+  // Top right: Warehouse badge (large & bold, auto-sized to prevent clipping longer labels)
+  doc.setFontSize(9.5);
+  doc.setFont('helvetica', 'bold');
+  const measuredBadgeWidth = doc.getTextWidth(resolvedWhLabel);
+  const badgeWidth = Math.max(32, Math.min(72, Math.ceil(measuredBadgeWidth + 6)));
+  const badgeX = pageWidth - margin - badgeWidth - 3;
   doc.setFillColor(248, 250, 252);
   doc.setDrawColor(15, 23, 42);
   doc.setLineWidth(0.5);
   doc.roundedRect(badgeX, margin + 3.5, badgeWidth, 7.5, 1, 1, 'FD');
   doc.setTextColor(15, 23, 42);
-  doc.setFontSize(10);
-  doc.setFont('helvetica', 'bold');
-  doc.text(resolvedWhLabel, badgeX + badgeWidth / 2, margin + 8.8, { align: 'center' });
+  doc.text(resolvedWhLabel, badgeX + badgeWidth / 2, margin + 8.6, { align: 'center' });
 
   // Large QR Code centered in its box (22mm x 22mm inside 32mm x 26mm box)
   const qrBoxWidth = 32;
   const qrBoxHeight = 26;
-  const qrBoxX = badgeX;
+  const qrBoxX = pageWidth - margin - qrBoxWidth - 3;
   const qrBoxY = margin + 12;
   const qrSize = 22; // 22 x 22 mm
   const qrX = qrBoxX + (qrBoxWidth - qrSize) / 2;
@@ -531,11 +546,18 @@ export async function generateBinManifestPdfDoc(
     console.error('Failed to generate QR in PDF', err);
   }
 
-  // Left Header Text: ENLARGED EXTRA BOLD LOKASI BIN (26pt) & NAMA BARANG (16pt)
+  // Left Header Text: ENLARGED EXTRA BOLD LOKASI BIN (up to 26pt, auto-fit before badge) & NAMA BARANG (16pt)
+  const binHeaderText = `LOKASI BIN: ${binCode.toUpperCase()}`;
+  const maxBinHeaderWidth = Math.min(badgeX, qrBoxX) - (margin + 6) - 4;
+  let binFontSize = 26;
   doc.setTextColor(15, 23, 42);
-  doc.setFontSize(26);
   doc.setFont('helvetica', 'bold');
-  doc.text(`LOKASI BIN: ${binCode.toUpperCase()}`, margin + 6, margin + 16);
+  doc.setFontSize(binFontSize);
+  while (binFontSize > 16 && doc.getTextWidth(binHeaderText) > maxBinHeaderWidth) {
+    binFontSize -= 1;
+    doc.setFontSize(binFontSize);
+  }
+  doc.text(binHeaderText, margin + 6, margin + 17);
 
   doc.setTextColor(15, 23, 42);
   doc.setFontSize(16);

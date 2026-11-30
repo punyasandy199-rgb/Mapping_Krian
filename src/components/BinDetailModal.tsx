@@ -9,6 +9,7 @@ import {
   computePalletStockStatus,
   resolvePalletWarehouseLocation,
   resolveWarehouseForBin,
+  resolveBinWarehouseDisplayLabel,
   getBinMaxCapacity,
   isPalletPendingBinPlot,
   mapGroupToCanonicalWarehouse
@@ -90,14 +91,14 @@ export const BinDetailModal: React.FC<BinDetailModalProps> = ({
 
   const upperBin = binCode.trim().toUpperCase();
   const binWarehouse = resolveWarehouseForBin(upperBin, masterWarehouses, null);
-  const resolvedWarehouseLabel =
-    warehouseLabel?.trim().toUpperCase() ||
-    (binWarehouse ? `${binWarehouse.namaGudang.toUpperCase()} · ${binWarehouse.locationGroup.toUpperCase()}` : 'GUDANG 05');
 
   // Filter and sort all items stored in this Bin (exclude pendingBinPlot):
   const rawBinRecords = records.filter(
     (r) => !isPalletPendingBinPlot(r) && (r.lokasiBin || '').trim().toUpperCase() === upperBin
   );
+  const resolvedWarehouseLabel =
+    warehouseLabel?.trim().toUpperCase() ||
+    resolveBinWarehouseDisplayLabel(upperBin, masterWarehouses, rawBinRecords);
   const itemsInBin = sortBinRecordsByLoadingOrder(rawBinRecords);
   const activeItems = itemsInBin.filter((r) => r.status !== 'OUT');
   const pickedItems = itemsInBin.filter((r) => r.status === 'OUT');
@@ -746,6 +747,7 @@ export const BinDetailModal: React.FC<BinDetailModalProps> = ({
           binCode={binCode}
           warehouseLabel={resolvedWarehouseLabel}
           records={itemsInBin}
+          masterWarehouses={masterWarehouses}
           masterRoutes={masterRoutes}
           onReorderPallets={onReorderPallets}
           onProcessOutbound={onProcessOutbound}

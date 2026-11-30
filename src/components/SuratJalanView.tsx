@@ -45,7 +45,8 @@ import {
   ChevronDown,
   AlertTriangle,
   FileSpreadsheet,
-  Lock
+  Lock,
+  QrCode
 } from 'lucide-react';
 import { SuratJalanPrintModal, SuratJalanPrintModel } from './SuratJalanPrintModal';
 import { getPalletBatches } from '../utils/batchCalculator';
@@ -75,6 +76,7 @@ interface SuratJalanViewProps {
   blacklistRecords?: BlacklistRecord[];
   onSaveSuratJalan: (record: SuratJalanRecord) => Promise<void>;
   onDeleteSuratJalan?: (record: SuratJalanRecord) => Promise<void>;
+  onOpenReceiveAllocation?: (sj: SuratJalanRecord) => void;
   sheetsSyncStatus?: SuratJalanSheetsSyncStatus;
 }
 
@@ -269,6 +271,7 @@ export const SuratJalanView: React.FC<SuratJalanViewProps> = ({
   blacklistRecords = [],
   onSaveSuratJalan,
   onDeleteSuratJalan,
+  onOpenReceiveAllocation,
   sheetsSyncStatus
 }) => {
   // Sub-tabs: Buat Baru vs Riwayat Surat Jalan
@@ -4005,6 +4008,17 @@ export const SuratJalanView: React.FC<SuratJalanViewProps> = ({
                             </div>
                           ) : (
                             <div className="flex items-center justify-center gap-1.5">
+                              {onOpenReceiveAllocation && (sj.palletIds?.length || 0) > 0 && (
+                                <button
+                                  type="button"
+                                  onClick={() => onOpenReceiveAllocation(sj)}
+                                  className="p-1.5 text-indigo-700 dark:text-indigo-300 bg-indigo-50 dark:bg-indigo-950/60 border border-indigo-200 dark:border-indigo-800 rounded-lg hover:bg-indigo-100 transition-colors cursor-pointer"
+                                  title="Alokasi Bin Penerima (QR)"
+                                  aria-label="Alokasi Bin Penerima (QR)"
+                                >
+                                  <QrCode className="w-3.5 h-3.5" />
+                                </button>
+                              )}
                               <button
                                 type="button"
                                 onClick={() => handleOpenEditModal(sj)}
@@ -4782,6 +4796,7 @@ export const SuratJalanView: React.FC<SuratJalanViewProps> = ({
         masterRoutes={masterRoutes}
         initialPrintModel={printModel}
         onPrintModelChange={setPrintModel}
+        onOpenReceiveAllocation={onOpenReceiveAllocation}
       />
     </div>
   );

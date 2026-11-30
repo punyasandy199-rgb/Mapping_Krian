@@ -18,6 +18,7 @@ import {
   isPalletPendingBinPlot,
   mapGroupToCanonicalWarehouse,
   resolveWarehouseForBin,
+  resolveBinWarehouseDisplayLabel,
   resolvePalletWarehouseLocation,
   computePalletStockStatus,
   resolvePalletQcStatus,
@@ -771,7 +772,8 @@ export const PalletHistoryTable: React.FC<PalletHistoryTableProps> = ({
   const handleDownloadBinManifest = async (binCode: string, items: PalletRecord[]) => {
     try {
       setIsExportingPdf(true);
-      await downloadBinManifestPdf(binCode, items);
+      const whLabel = resolveBinWarehouseDisplayLabel(binCode, masterWarehouses, items);
+      await downloadBinManifestPdf(binCode, items, undefined, whLabel);
     } catch (err) {
       console.error(err);
       alert('Gagal mengunduh PDF kartu bin');
@@ -2959,21 +2961,30 @@ export const PalletHistoryTable: React.FC<PalletHistoryTableProps> = ({
       />
 
       {/* Print Bin Manifest Modal for Bin Card */}
-      {binManifestTarget && (
-        <PrintBinManifestModal
-          isOpen={true}
-          onClose={() => setBinManifestTarget(null)}
-          binCode={binManifestTarget.binCode}
-          records={
-            groupedBins.find((g) => g.binCode === binManifestTarget.binCode)?.items ??
-            binManifestTarget.records
-          }
-          masterRoutes={masterRoutes}
-          onReorderPallets={onReorderPallets}
-          onProcessOutbound={onProcessOutbound}
-          onRestoreOutbound={onRestoreOutbound}
-        />
-      )}
+      {binManifestTarget && (() => {
+        const targetRecords =
+          groupedBins.find((g) => g.binCode === binManifestTarget.binCode)?.items ??
+          binManifestTarget.records;
+        const targetWhLabel = resolveBinWarehouseDisplayLabel(
+          binManifestTarget.binCode,
+          masterWarehouses,
+          targetRecords
+        );
+        return (
+          <PrintBinManifestModal
+            isOpen={true}
+            onClose={() => setBinManifestTarget(null)}
+            binCode={binManifestTarget.binCode}
+            warehouseLabel={targetWhLabel}
+            records={targetRecords}
+            masterWarehouses={masterWarehouses}
+            masterRoutes={masterRoutes}
+            onReorderPallets={onReorderPallets}
+            onProcessOutbound={onProcessOutbound}
+            onRestoreOutbound={onRestoreOutbound}
+          />
+        );
+      })()}
 
       {/* Print-Only Container */}
       <div className="print-only">

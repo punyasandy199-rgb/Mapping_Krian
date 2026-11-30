@@ -1,5 +1,9 @@
 import React, { useState } from 'react';
-import { PalletRecord } from '../types/warehouse';
+import {
+  PalletRecord,
+  DEFAULT_MASTER_WAREHOUSES,
+  resolveBinWarehouseDisplayLabel
+} from '../types/warehouse';
 import { BarcodeRenderer } from './BarcodeRenderer';
 import { QrCodeRenderer } from './QrCodeRenderer';
 import { downloadPalletLabelPdf } from '../utils/pdfGenerator';
@@ -64,7 +68,16 @@ export const ThermalLabelCard: React.FC<ThermalLabelCardProps> = ({
           <div className="flex-1 text-center">
             <div className="text-[11px] font-bold tracking-wider text-slate-700 uppercase flex items-center justify-center gap-1">
               <MapPin className="w-3.5 h-3.5 text-blue-600" />
-              LOKASI BIN GUDANG
+              {(() => {
+                const whShort = resolveBinWarehouseDisplayLabel(
+                  record.lokasiBin || '',
+                  DEFAULT_MASTER_WAREHOUSES,
+                  [record]
+                )
+                  .split('·')[0]
+                  .trim();
+                return whShort ? `LOKASI BIN ${whShort}` : 'LOKASI BIN GUDANG';
+              })()}
             </div>
             <div className="text-3xl font-black tracking-widest font-mono text-slate-950 mt-0.5">
               {record.lokasiBin || '5A.1'}

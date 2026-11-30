@@ -24,6 +24,7 @@ import {
   DEFAULT_MASTER_WAREHOUSES,
   getWarehouseRackSlots,
   resolveWarehouseForBin,
+  resolveBinWarehouseDisplayLabel,
   mapGroupToCanonicalWarehouse,
   resolvePalletQcStatus,
   isSukodonoDestination,
@@ -41,6 +42,10 @@ import { BinDetailModal } from './components/BinDetailModal';
 import { PrintBinManifestModal } from './components/PrintBinManifestModal';
 import { DataBackupModal } from './components/DataBackupModal';
 import { SuratJalanView } from './components/SuratJalanView';
+import {
+  SuratJalanReceiveModal,
+  PalletBinAllocationItem
+} from './components/SuratJalanReceiveModal';
 import { LocationPortalView } from './components/LocationPortalView';
 import {
   GoogleSheetsSyncView,
@@ -445,6 +450,26 @@ export default function App() {
     }
   });
 
+  // Scan-Only / Modal Surat Jalan Receive Multi-Bin Mode saat URL berisi ?sj_receive=...
+  const [receiveSjTarget, setReceiveSjTarget] = useState<{
+    id: string;
+    no?: string;
+    isolated: boolean;
+  } | null>(() => {
+    try {
+      const searchParams = new URLSearchParams(window.location.search);
+      const sjId = (searchParams.get('sj_receive') || '').trim();
+      const sjNo = (searchParams.get('sj_no') || '').trim();
+      if (sjId || sjNo) {
+        return { id: sjId, no: sjNo || undefined, isolated: true };
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  });
+  const [isSjCloudLoaded, setIsSjCloudLoaded] = useState(false);
+
   // 2-Level Portal Navigation State
   const [portalLocationGroup, setPortalLocationGroup] =
     useState<WarehouseLocationGroup | null>(null);
@@ -791,6 +816,7 @@ export default function App() {
           cloudSurat.filter((sj) => sj && !PURGED_SURAT_JALAN_IDS.has(sj.id))
         );
       }
+      setIsSjCloudLoaded(true);
     });
 
     // 9. Subscribe to Master Warehouses (Lokasi & Sub-Lokasi Gudang)
@@ -2206,6 +2232,80 @@ export default function App() {
     });
   };
 
+  const handleAllocateSuratJalanPalletsToBins = async ({
+    suratJalan,
+    allocations,
+    targetWarehouse,
+    petugas
+  }: {
+    suratJalan: SuratJalanRecord;
+    allocations: PalletBinAllocationItem[];
+    targetWarehouse: string;
+    petugas: string;
+  }) => {
+    if (allocations.length === 0) return;
+    const nowIso = new Date().toISOString();
+    const cleanWarehouse =
+      mapGroupToCanonicalWarehouse(targetWarehouse) || targetWarehouse.trim();
+    const allocMap = new Map(
+      allocations.map((a) => [a.pallet.id, a.targetBin.trim().toUpperCase()])
+    );
+    const receiveNoteTag = `Terima via QR SJ ${suratJalan.noSuratJalan}`;
+
+    const updatedRecordsList: PalletRecord[] = [];
+    records.forEach((r) => {
+      const newBin = allocMap.get(r.id);
+      if (!newBin) return;
+
+      const fromWh =
+        r.lokasiGudang ||
+        suratJalan.ruteDariNama ||
+        'SJA 3 (SJA Sukodono)';
+
+      const existingOps = [...(r.operHistory || [])];
+      const existingIdx = existingOps.findIndex((op) => op.catatan === receiveNoteTag);
+      const nextOp = {
+        dariGudang:
+          existingIdx >= 0 ? existingOps[existingIdx].dariGudang : fromWh,
+        keGudang: cleanWarehouse,
+        tanggalOper: nowIso,
+        binBaru: newBin,
+        petugas: petugas || 'Petugas Penerima',
+        catatan: receiveNoteTag
+      };
+      if (existingIdx >= 0) {
+        existingOps[existingIdx] = nextOp;
+      } else {
+        existingOps.push(nextOp);
+      }
+
+      updatedRecordsList.push({
+        ...r,
+        lokasiBin: newBin,
+        lokasiGudang: cleanWarehouse,
+        gudangAsal: r.gudangAsal || fromWh,
+        pendingBinPlot: false,
+        binOrder: undefined,
+        status: 'IN',
+        tujuanPengambilan: undefined,
+        tanggalPengambilan: undefined,
+        petugasPengambilan: undefined,
+        operHistory: existingOps.slice(-2),
+        updatedAt: nowIso,
+        lastUpdateAction: `Terima SJ ${suratJalan.noSuratJalan} → Bin ${newBin}`
+      });
+    });
+
+    if (updatedRecordsList.length === 0) return;
+    const updatedMap = new Map(updatedRecordsList.map((u) => [u.id, u]));
+    setRecords((prev) => prev.map((r) => updatedMap.get(r.id) || r));
+
+    await Promise.all(
+      updatedRecordsList.map((p) => updatePalletRecord(p).catch(() => undefined))
+    );
+    setLocalMutationVersion((v) => v + 1);
+  };
+
   const handleReorderPallets = async (orderedPallets: PalletRecord[]) => {
     const updates = computeReorderedBinEntries(orderedPallets);
     if (updates.length === 0) return;
@@ -2448,6 +2548,40 @@ export default function App() {
     />
   );
 
+  // ISOLATED QR SCAN SURAT JALAN RECEIVE MODE (?sj_receive=...) -> Alokasi Multi-Bin oleh Petugas Penerima
+  const matchedReceiveSj = receiveSjTarget
+    ? suratJalanHistory.find(
+        (sj) =>
+          (receiveSjTarget.id && sj.id === receiveSjTarget.id) ||
+          (receiveSjTarget.no &&
+            sj.noSuratJalan.toLowerCase() === receiveSjTarget.no.toLowerCase())
+      ) || null
+    : null;
+
+  if (receiveSjTarget?.isolated) {
+    const handleExitReceiveScanMode = () => {
+      try {
+        window.history.replaceState({}, '', window.location.pathname);
+      } catch {}
+      setReceiveSjTarget(null);
+    };
+
+    return (
+      <SuratJalanReceiveModal
+        isOpen={true}
+        isolatedScanMode={true}
+        isLoadingSuratJalan={!isSjCloudLoaded}
+        requestedSjNo={receiveSjTarget.no}
+        onClose={handleExitReceiveScanMode}
+        suratJalan={matchedReceiveSj}
+        allRecords={records}
+        masterWarehouses={masterWarehouses}
+        defaultPetugas={currentOperator?.nama || 'Petugas Penerima'}
+        onAllocatePalletsToBins={handleAllocateSuratJalanPalletsToBins}
+      />
+    );
+  }
+
   // ISOLATED QR SCAN BIN MODE (?bin=5A.1) -> HANYA tampilkan pallet di Bin tersebut!
   if (scanOnlyBin) {
     const scanWarehouse = resolveWarehouseForBin(
@@ -2474,10 +2608,14 @@ export default function App() {
         isolatedScanMode={true}
         onClose={handleExitScanMode}
         binCode={scanOnlyBin}
-        warehouseLabel={`${scanWarehouse?.namaGudang || 'Gudang'} · ${
-          scanWarehouse?.locationGroup || 'Gd. KRIAN'
-        }`}
+        warehouseLabel={resolveBinWarehouseDisplayLabel(
+          scanOnlyBin,
+          masterWarehouses,
+          binOnlyRecords,
+          scanWarehouse
+        )}
         records={binOnlyRecords}
+        masterWarehouses={masterWarehouses}
         masterRoutes={masterRoutes}
         onReorderPallets={handleReorderPallets}
         onProcessOutbound={handleProcessOutbound}
@@ -3249,6 +3387,9 @@ export default function App() {
               blacklistRecords={blacklistRecords}
               onSaveSuratJalan={handleSaveSuratJalan}
               onDeleteSuratJalan={handleDeleteSuratJalan}
+              onOpenReceiveAllocation={(sj) =>
+                setReceiveSjTarget({ id: sj.id, no: sj.noSuratJalan, isolated: false })
+              }
               sheetsSyncStatus={{
                 autoSyncEnabled,
                 syncMode,
@@ -3405,13 +3546,33 @@ export default function App() {
         isOpen={isScannerOpen}
         onClose={() => setIsScannerOpen(false)}
         records={records}
+        suratJalanHistory={suratJalanHistory}
         onSelectBinManifest={(binCode: string) => {
           setSelectedBinForModal(binCode);
           setIsPrintManifestOpen(true);
         }}
+        onOpenSuratJalanReceive={(sj) =>
+          setReceiveSjTarget({ id: sj.id, no: sj.noSuratJalan, isolated: false })
+        }
         onProcessOutbound={handleProcessOutbound}
         onOpenBinDetail={handleOpenBinDetail}
       />
+
+      {/* Surat Jalan QR Receive & Multi-Bin Allocation Modal */}
+      {receiveSjTarget && !receiveSjTarget.isolated && (
+        <SuratJalanReceiveModal
+          isOpen={true}
+          isolatedScanMode={false}
+          isLoadingSuratJalan={!isSjCloudLoaded}
+          requestedSjNo={receiveSjTarget.no}
+          onClose={() => setReceiveSjTarget(null)}
+          suratJalan={matchedReceiveSj}
+          allRecords={records}
+          masterWarehouses={masterWarehouses}
+          defaultPetugas={currentOperator?.nama || 'Petugas Penerima'}
+          onAllocatePalletsToBins={handleAllocateSuratJalanPalletsToBins}
+        />
+      )}
 
       {/* Bin Detail Modal */}
       <BinDetailModal
@@ -3421,14 +3582,12 @@ export default function App() {
           setSelectedBinForModal(null);
         }}
         binCode={selectedBinForModal || ''}
-        warehouseLabel={(() => {
-          const wh = resolveWarehouseForBin(
-            selectedBinForModal || '',
-            masterWarehouses,
-            activeWarehouse
-          );
-          return wh ? `${wh.namaGudang} · ${wh.locationGroup}` : activeWarehouse.namaGudang;
-        })()}
+        warehouseLabel={resolveBinWarehouseDisplayLabel(
+          selectedBinForModal || '',
+          masterWarehouses,
+          records,
+          activeWarehouse
+        )}
         records={records}
         masterWarehouses={masterWarehouses}
         masterRoutes={masterRoutes}
@@ -3453,15 +3612,14 @@ export default function App() {
           setSelectedBinForModal(null);
         }}
         binCode={selectedBinForModal || ''}
-        warehouseLabel={(() => {
-          const wh = resolveWarehouseForBin(
-            selectedBinForModal || '',
-            masterWarehouses,
-            activeWarehouse
-          );
-          return wh ? `${wh.namaGudang} · ${wh.locationGroup}` : activeWarehouse.namaGudang;
-        })()}
+        warehouseLabel={resolveBinWarehouseDisplayLabel(
+          selectedBinForModal || '',
+          masterWarehouses,
+          records,
+          activeWarehouse
+        )}
         records={records}
+        masterWarehouses={masterWarehouses}
         masterRoutes={masterRoutes}
         onReorderPallets={handleReorderPallets}
         onProcessOutbound={handleProcessOutbound}

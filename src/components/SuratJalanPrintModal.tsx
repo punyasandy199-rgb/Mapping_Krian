@@ -15,8 +15,10 @@ import {
   formatPalletBoxRanges,
   getPalletBatches
 } from '../utils/batchCalculator';
-import { X, Printer, Download, CheckCircle, FileText, ExternalLink, AlertCircle } from 'lucide-react';
+import { X, Printer, Download, CheckCircle, FileText, ExternalLink, AlertCircle, QrCode } from 'lucide-react';
 import jsPDF from 'jspdf';
+import QRCode from 'qrcode';
+import { QrCodeRenderer } from './QrCodeRenderer';
 
 export type SuratJalanPrintModel = 'internal' | 'external';
 
@@ -30,6 +32,7 @@ interface SuratJalanPrintModalProps {
   masterItems?: MasterItem[];
   initialPrintModel?: SuratJalanPrintModel;
   onPrintModelChange?: (model: SuratJalanPrintModel) => void;
+  onOpenReceiveAllocation?: (sj: SuratJalanRecord) => void;
 }
 
 interface PickedItemRow {
@@ -393,7 +396,8 @@ export const SuratJalanPrintModal: React.FC<SuratJalanPrintModalProps> = ({
   masterRoutes = [],
   masterItems = [],
   initialPrintModel = 'internal',
-  onPrintModelChange
+  onPrintModelChange,
+  onOpenReceiveAllocation
 }) => {
   const [activeDocIndex, setActiveDocIndex] = useState(0);
   const [printModel, setPrintModel] = useState<SuratJalanPrintModel>(initialPrintModel);
@@ -429,7 +433,21 @@ export const SuratJalanPrintModal: React.FC<SuratJalanPrintModalProps> = ({
 
   if (!isOpen || docsList.length === 0) return null;
 
-  const renderSingleRecordToPdf = (doc: jsPDF, targetRecord: SuratJalanRecord) => {
+  const buildSuratJalanReceiveUrl = (targetRecord: SuratJalanRecord): string => {
+    const query = `?sj_receive=${encodeURIComponent(targetRecord.id)}&sj_no=${encodeURIComponent(
+      targetRecord.noSuratJalan || ''
+    )}`;
+    if (typeof window !== 'undefined') {
+      return `${window.location.origin}${window.location.pathname}${query}`;
+    }
+    return query;
+  };
+
+  const renderSingleRecordToPdf = (
+    doc: jsPDF,
+    targetRecord: SuratJalanRecord,
+    qrDataUrl?: string
+  ) => {
     // True Portrait continuous form 21,5 x 28 cm (215mm x 280mm, height > width agar TIDAK miring/rotasi 90°).
     // Margin atas & bawah konsisten 9mm agar kepala form tidak terpotong & bagian bawah tidak mepet di printer dot matriks.
     const pageWidth = 215;
@@ -858,10 +876,48 @@ export const SuratJalanPrintModal: React.FC<SuratJalanPrintModalProps> = ({
         });
         currentY += rH;
       });
+
+      if (qrDataUrl) {
+        const qrBoxH = 23;
+        if (currentY + qrBoxH + 3 > fullPageLimitY) {
+          doc.addPage([215, 280], 'portrait');
+          currentY = marginY;
+        } else {
+          currentY += 3;
+        }
+        doc.rect(marginX, currentY, contentWidth, qrBoxH);
+        const qrSize = 19;
+        doc.addImage(qrDataUrl, 'PNG', marginX + contentWidth - qrSize - 2.5, currentY + 2, qrSize, qrSize);
+        doc.setFont('helvetica', 'bold');
+        doc.setFontSize(7.5);
+        doc.text(
+          `QR PENERIMAAN & ALOKASI BIN GUDANG TUJUAN (${targetRecord.noSuratJalan})`,
+          marginX + 3,
+          currentY + 6
+        );
+        doc.setFont('helvetica', 'normal');
+        doc.setFontSize(6.8);
+        doc.text(
+          `Rute: ${targetRecord.ruteDariNama} -> ${
+            targetRecord.ruteTujuanKode || targetRecord.ruteTujuanNama
+          } (${pickedRows.length} Pallet)`,
+          marginX + 3,
+          currentY + 11.2
+        );
+        doc.text(
+          'Scan QR di samping oleh petugas penerima untuk mengalokasikan pallet ke 1 atau lebih nomor Bin tujuan.',
+          marginX + 3,
+          currentY + 16.4
+        );
+      }
     }
   };
 
-  const renderExternalRecordToPdf = (doc: jsPDF, targetRecord: SuratJalanRecord) => {
+  const renderExternalRecordToPdf = (
+    doc: jsPDF,
+    targetRecord: SuratJalanRecord,
+    qrDataUrl?: string
+  ) => {
     // Full A4 Portrait (210mm x 297mm) - Dimaksimalkan kiri-kanan (margin 4mm, lebar konten 202mm) & font lebih besar
     const pageWidth = 210;
     const pageHeight = 297;
@@ -1261,10 +1317,44 @@ export const SuratJalanPrintModal: React.FC<SuratJalanPrintModalProps> = ({
         });
         appY += rH;
       });
+
+      if (qrDataUrl) {
+        const qrBoxH = 24;
+        if (appY + qrBoxH + 3 > pageHeight - 10) {
+          doc.addPage('a4', 'portrait');
+          appY = marginY;
+        } else {
+          appY += 3;
+        }
+        doc.rect(marginX, appY, appContentW, qrBoxH);
+        const qrSize = 20;
+        doc.addImage(qrDataUrl, 'PNG', marginX + appContentW - qrSize - 2.5, appY + 2, qrSize, qrSize);
+        doc.setFont('helvetica', 'bold');
+        doc.setFontSize(8);
+        doc.text(
+          `QR PENERIMAAN & ALOKASI BIN GUDANG TUJUAN (${targetRecord.noSuratJalan})`,
+          marginX + 3,
+          appY + 6.5
+        );
+        doc.setFont('helvetica', 'normal');
+        doc.setFontSize(7.2);
+        doc.text(
+          `Rute: ${targetRecord.ruteDariNama} -> ${
+            targetRecord.ruteTujuanKode || targetRecord.ruteTujuanNama
+          } (${pickedRows.length} Pallet)`,
+          marginX + 3,
+          appY + 11.8
+        );
+        doc.text(
+          'Scan QR di samping oleh petugas penerima untuk mengalokasikan pallet ke 1 atau lebih nomor Bin tujuan.',
+          marginX + 3,
+          appY + 17.2
+        );
+      }
     }
   };
 
-  const buildSuratJalanPdfDoc = (enableAutoPrint = false): jsPDF => {
+  const buildSuratJalanPdfDoc = async (enableAutoPrint = false): Promise<jsPDF> => {
     const isExternal = printModel === 'external';
     const doc = new jsPDF({
       orientation: 'portrait',
@@ -1276,14 +1366,30 @@ export const SuratJalanPrintModal: React.FC<SuratJalanPrintModalProps> = ({
       doc.autoPrint();
     }
 
+    const qrDataUrls = await Promise.all(
+      docsList.map(async (sjRec) => {
+        const rows = buildPickedRowsForRecord(sjRec, palletRecords);
+        if (rows.length === 0) return undefined;
+        try {
+          return await QRCode.toDataURL(buildSuratJalanReceiveUrl(sjRec), {
+            width: 180,
+            margin: 1,
+            color: { dark: '#000000', light: '#ffffff' }
+          });
+        } catch {
+          return undefined;
+        }
+      })
+    );
+
     docsList.forEach((sjRec, idx) => {
       if (idx > 0) {
         doc.addPage(isExternal ? 'a4' : [215, 280], 'portrait');
       }
       if (isExternal) {
-        renderExternalRecordToPdf(doc, sjRec);
+        renderExternalRecordToPdf(doc, sjRec, qrDataUrls[idx]);
       } else {
-        renderSingleRecordToPdf(doc, sjRec);
+        renderSingleRecordToPdf(doc, sjRec, qrDataUrls[idx]);
       }
     });
 
@@ -1301,9 +1407,9 @@ export const SuratJalanPrintModal: React.FC<SuratJalanPrintModalProps> = ({
     document.body.removeChild(link);
   };
 
-  const handleDownloadPdf = () => {
+  const handleDownloadPdf = async () => {
     try {
-      const doc = buildSuratJalanPdfDoc(false);
+      const doc = await buildSuratJalanPdfDoc(false);
       const firstNo = docsList[0]?.noSuratJalan || 'Dokumen';
       const safeFilename =
         docsList.length > 1
@@ -1316,7 +1422,7 @@ export const SuratJalanPrintModal: React.FC<SuratJalanPrintModalProps> = ({
     }
   };
 
-  const handlePrint = () => {
+  const handlePrint = async () => {
     let printDialogOpened = false;
     const onBeforePrint = () => {
       printDialogOpened = true;
@@ -1332,7 +1438,7 @@ export const SuratJalanPrintModal: React.FC<SuratJalanPrintModalProps> = ({
 
     if (!printDialogOpened) {
       try {
-        const doc = buildSuratJalanPdfDoc(true);
+        const doc = await buildSuratJalanPdfDoc(true);
         const pdfBlob = doc.output('blob');
         if (printFallbackUrl) {
           URL.revokeObjectURL(printFallbackUrl);
@@ -1692,6 +1798,29 @@ export const SuratJalanPrintModal: React.FC<SuratJalanPrintModalProps> = ({
                     ))}
                   </tbody>
                 </table>
+
+                {/* QR Penerimaan & Alokasi Multi-Bin di bagian bawah List Pallet */}
+                <div className="sj-avoid-break mt-2 pt-2 border-t border-black flex items-center justify-between gap-3 text-black">
+                  <div className="space-y-0.5 text-[10px]">
+                    <div className="font-bold uppercase">
+                      QR Penerimaan &amp; Alokasi Bin Gudang Tujuan ({targetRecord.noSuratJalan})
+                    </div>
+                    <div>
+                      Rute: <strong>{targetRecord.ruteDariNama}</strong> &rarr;{' '}
+                      <strong>{targetRecord.ruteTujuanKode || targetRecord.ruteTujuanNama}</strong> (
+                      {pickedRows.length} Pallet)
+                    </div>
+                    <div className="text-[9.5px]">
+                      Scan QR di samping oleh petugas penerima untuk mengalokasikan pallet ke 1 atau lebih nomor Bin tujuan.
+                    </div>
+                  </div>
+                  <QrCodeRenderer
+                    value={buildSuratJalanReceiveUrl(targetRecord)}
+                    size={68}
+                    showLabel={false}
+                    className="!p-1 !border-black !rounded-none !shadow-none shrink-0"
+                  />
+                </div>
               </div>
             )}
           </React.Fragment>
@@ -2044,6 +2173,29 @@ export const SuratJalanPrintModal: React.FC<SuratJalanPrintModalProps> = ({
                     ))}
                   </tbody>
                 </table>
+
+                {/* QR Penerimaan & Alokasi Multi-Bin di bagian bawah List Pallet */}
+                <div className="sj-avoid-break mt-2 pt-2 border-t border-black flex items-center justify-between gap-3 text-black">
+                  <div className="space-y-0.5 text-[10px]">
+                    <div className="font-bold uppercase">
+                      QR Penerimaan &amp; Alokasi Bin Gudang Tujuan ({targetRecord.noSuratJalan})
+                    </div>
+                    <div>
+                      Rute: <strong>{targetRecord.ruteDariNama}</strong> &rarr;{' '}
+                      <strong>{targetRecord.ruteTujuanKode || targetRecord.ruteTujuanNama}</strong> (
+                      {pickedRows.length} Pallet)
+                    </div>
+                    <div className="text-[9.5px]">
+                      Scan QR di samping oleh petugas penerima untuk mengalokasikan pallet ke 1 atau lebih nomor Bin tujuan.
+                    </div>
+                  </div>
+                  <QrCodeRenderer
+                    value={buildSuratJalanReceiveUrl(targetRecord)}
+                    size={68}
+                    showLabel={false}
+                    className="!p-1 !border-black !rounded-none !shadow-none shrink-0"
+                  />
+                </div>
               </div>
             </div>
           )}
@@ -2167,7 +2319,21 @@ export const SuratJalanPrintModal: React.FC<SuratJalanPrintModalProps> = ({
                 </div>
               </div>
 
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                {onOpenReceiveAllocation &&
+                  docsList[activeDocIndex] &&
+                  buildPickedRowsForRecord(docsList[activeDocIndex], palletRecords).length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => onOpenReceiveAllocation(docsList[activeDocIndex])}
+                      className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-indigo-600 hover:bg-indigo-700 rounded-lg shadow-xs transition-colors cursor-pointer"
+                      title="Buka halaman alokasi Bin penerima seperti hasil scan QR"
+                    >
+                      <QrCode className="w-4 h-4" />
+                      <span>Alokasi Bin Penerima (QR)</span>
+                    </button>
+                  )}
+
                 <button
                   type="button"
                   onClick={handlePrint}

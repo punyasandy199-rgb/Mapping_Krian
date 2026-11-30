@@ -3,7 +3,10 @@ import {
   PalletRecord,
   OUTBOUND_DESTINATIONS,
   MasterRoute,
-  DEFAULT_MASTER_ROUTES
+  MasterWarehouse,
+  DEFAULT_MASTER_ROUTES,
+  DEFAULT_MASTER_WAREHOUSES,
+  resolveBinWarehouseDisplayLabel
 } from '../types/warehouse';
 import { QrCodeRenderer } from './QrCodeRenderer';
 import { downloadBinManifestPdf, openBinManifestPdfInNewTab } from '../utils/pdfGenerator';
@@ -35,6 +38,7 @@ interface PrintBinManifestModalProps {
   warehouseLabel?: string;
   isolatedScanMode?: boolean;
   records: PalletRecord[];
+  masterWarehouses?: MasterWarehouse[];
   masterRoutes?: MasterRoute[];
   onReorderPallets?: (orderedRecords: PalletRecord[]) => Promise<void> | void;
   onProcessOutbound?: (palletIds: string[], destination: string, petugas?: string) => Promise<void> | void;
@@ -48,6 +52,7 @@ export const PrintBinManifestModal: React.FC<PrintBinManifestModalProps> = ({
   warehouseLabel,
   isolatedScanMode = false,
   records,
+  masterWarehouses = DEFAULT_MASTER_WAREHOUSES,
   masterRoutes = DEFAULT_MASTER_ROUTES,
   onReorderPallets,
   onProcessOutbound,
@@ -63,10 +68,8 @@ export const PrintBinManifestModal: React.FC<PrintBinManifestModalProps> = ({
 
   const resolvedWarehouseLabel = useMemo(() => {
     if (warehouseLabel && warehouseLabel.trim()) return warehouseLabel.trim().toUpperCase();
-    const upper = (binCode || '').trim().toUpperCase();
-    if (upper.startsWith('6')) return 'GUDANG 06';
-    return 'GUDANG 05';
-  }, [warehouseLabel, binCode]);
+    return resolveBinWarehouseDisplayLabel(binCode, masterWarehouses, records);
+  }, [warehouseLabel, binCode, masterWarehouses, records]);
 
   useEffect(() => {
     return () => {
