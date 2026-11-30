@@ -1,12 +1,16 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import {
   PalletRowInput,
+  PalletRecord,
   PalletQcStatus,
   PALLET_QC_STATUSES,
   MasterItem,
   MasterWarehouse,
   COMMON_UNITS,
   getWarehouseRackSlots,
+  getBinMaxCapacity,
+  countUniqueActivePalletsInBin,
+  isPalletPendingBinPlot,
   deriveAsalPacking
 } from '../types/warehouse';
 import { calculateBatchBoxCount } from '../utils/batchCalculator';
@@ -28,6 +32,7 @@ import {
 
 interface PalletInputFormProps {
   masterItems: MasterItem[];
+  records?: PalletRecord[];
   activeWarehouse?: MasterWarehouse | null;
   onOpenMasterDatabase: () => void;
   onOpenBinDetail: (binCode: string) => void;
@@ -72,6 +77,7 @@ function computeCombinedBoxesFromRow(row: PalletRowInput): number | null {
 
 export const PalletInputForm: React.FC<PalletInputFormProps> = ({
   masterItems,
+  records = [],
   activeWarehouse,
   onOpenMasterDatabase,
   onOpenBinDetail,
@@ -87,6 +93,27 @@ export const PalletInputForm: React.FC<PalletInputFormProps> = ({
   useEffect(() => {
     setLokasiBin(`${rackConfig.leftPrefix}.1`);
   }, [rackConfig.leftPrefix]);
+
+  const binUniqueCountMap = useMemo(() => {
+    const sets = new Map<string, Set<string>>();
+    records.forEach((r) => {
+      if (r.status === 'OUT' || isPalletPendingBinPlot(r)) return;
+      const bin = (r.lokasiBin || '').trim().toUpperCase();
+      if (!bin || bin === 'BELUM PLOT') return;
+      if (!sets.has(bin)) sets.set(bin, new Set());
+      sets.get(bin)!.add((r.nomorPallet || '').trim().toUpperCase() || r.id);
+    });
+    const counts = new Map<string, number>();
+    sets.forEach((s, k) => counts.set(k, s.size));
+    return counts;
+  }, [records]);
+
+  const selectedBinUpper = lokasiBin.trim().toUpperCase();
+  const usedInSelectedBin =
+    binUniqueCountMap.get(selectedBinUpper) ??
+    countUniqueActivePalletsInBin(records, selectedBinUpper);
+  const maxCapSelectedBin = getBinMaxCapacity(selectedBinUpper, activeWarehouse);
+  const sisaSlotSelectedBin = Math.max(0, maxCapSelectedBin - usedInSelectedBin);
 
   // Mulai dengan 1 baris input kosong (No Pallet selalu kosong)
   const [rows, setRows] = useState<PalletRowInput[]>([
@@ -293,6 +320,27 @@ export const PalletInputForm: React.FC<PalletInputFormProps> = ({
 
     if (!lokasiBin.trim()) {
       newErrors['lokasiBin'] = 'Lokasi Bin wajib diisi (contoh: 5A.1)';
+    } else {
+      const targetBin = lokasiBin.trim().toUpperCase();
+      const maxCap = getBinMaxCapacity(targetBin, activeWarehouse);
+      const existingActiveKeys = new Set<string>();
+      records.forEach((r) => {
+        if (r.status === 'OUT' || isPalletPendingBinPlot(r)) return;
+        if ((r.lokasiBin || '').trim().toUpperCase() === targetBin) {
+          existingActiveKeys.add((r.nomorPallet || '').trim().toUpperCase() || r.id);
+        }
+      });
+      const incomingNewKeys = new Set<string>();
+      rows.forEach((row) => {
+        const np = row.nomorPallet.trim().toUpperCase();
+        if (np && !existingActiveKeys.has(np)) {
+          incomingNewKeys.add(np);
+        }
+      });
+      if (incomingNewKeys.size > 0 && existingActiveKeys.size + incomingNewKeys.size > maxCap) {
+        const sisa = Math.max(0, maxCap - existingActiveKeys.size);
+        newErrors['lokasiBin'] = `Kapasitas Bin ${targetBin} maksimal ${maxCap} Pallet (sudah terisi ${existingActiveKeys.size} Pallet, sisa ${sisa} slot). Pilih Bin lain atau ubah aturan kapasitas Bin di Master Gudang.`;
+      }
     }
 
     rows.forEach((row, idx) => {
@@ -418,7 +466,16 @@ export const PalletInputForm: React.FC<PalletInputFormProps> = ({
                     type="text"
                     required
                     value={lokasiBin}
-                    onChange={(e) => setLokasiBin(e.target.value.toUpperCase())}
+                    onChange={(e) => {
+                      setLokasiBin(e.target.value.toUpperCase());
+                      if (errors['lokasiBin']) {
+                        setErrors((prev) => {
+                          const next = { ...prev };
+                          delete next['lokasiBin'];
+                          return next;
+                        });
+                      }
+                    }}
                     placeholder={`Contoh: ${rackConfig.leftPrefix}.1, ${rackConfig.rightPrefix}.1`}
                     className={`max-w-xs w-full text-base font-mono font-extrabold text-blue-700 dark:text-blue-300 bg-white dark:bg-slate-900 border rounded-lg px-3.5 py-2 focus:outline-none focus:ring-2 focus:ring-blue-500 ${
                       errors['lokasiBin']
@@ -426,10 +483,31 @@ export const PalletInputForm: React.FC<PalletInputFormProps> = ({
                         : 'border-slate-300 dark:border-slate-700'
                     }`}
                   />
-                  <span className="text-xs text-slate-500 font-medium">
-                    (Berlaku untuk seluruh muatan di rak bin ini)
-                  </span>
+                  {selectedBinUpper && (
+                    <span
+                      className={`inline-flex items-center gap-1 text-xs font-mono font-bold px-2.5 py-1.5 rounded-lg border ${
+                        usedInSelectedBin > maxCapSelectedBin
+                          ? 'bg-rose-50 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300 border-rose-300 dark:border-rose-800'
+                          : usedInSelectedBin === maxCapSelectedBin
+                          ? 'bg-amber-50 dark:bg-amber-950/60 text-amber-700 dark:text-amber-300 border-amber-300 dark:border-amber-800'
+                          : 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 border-emerald-300 dark:border-emerald-800'
+                      }`}
+                    >
+                      Terisi {usedInSelectedBin}/{maxCapSelectedBin} Pallet &middot;{' '}
+                      {usedInSelectedBin > maxCapSelectedBin
+                        ? 'OVER'
+                        : usedInSelectedBin === maxCapSelectedBin
+                        ? 'PENUH'
+                        : `Sisa ${sisaSlotSelectedBin} slot`}
+                    </span>
+                  )}
                 </div>
+                {errors['lokasiBin'] && (
+                  <div className="flex items-center gap-1.5 text-xs text-red-600 dark:text-red-400 mt-1.5 font-semibold">
+                    <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                    <span>{errors['lokasiBin']}</span>
+                  </div>
+                )}
               </div>
 
               {/* Quick Select Buttons */}
@@ -437,7 +515,7 @@ export const PalletInputForm: React.FC<PalletInputFormProps> = ({
                 {/* Sisi Kiri */}
                 <div className="flex flex-wrap items-center gap-1.5 text-xs">
                   <span className="text-[10px] font-bold text-blue-700 dark:text-blue-300 bg-blue-100 dark:bg-blue-950 px-2 py-0.5 rounded">
-                    Kiri ({rackConfig.leftPrefix}.1–{rackConfig.leftPrefix}.{rackConfig.leftCount}):
+                    Kiri ({rackConfig.leftPrefix}.1–{rackConfig.leftPrefix}.{rackConfig.leftCount} · Maks {rackConfig.leftMaxPalletsPerBin}):
                   </span>
                   {rackConfig.slotsA.slice(0, 8).map((code) => (
                     <button
@@ -461,18 +539,22 @@ export const PalletInputForm: React.FC<PalletInputFormProps> = ({
                     className="text-xs font-mono bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded px-2 py-0.5 text-slate-700 dark:text-slate-300 focus:outline-none"
                   >
                     <option value="">Pilih {rackConfig.leftPrefix} (1-{rackConfig.leftCount})...</option>
-                    {rackConfig.slotsA.map((code) => (
-                      <option key={code} value={code}>
-                        Bin {code}
-                      </option>
-                    ))}
+                    {rackConfig.slotsA.map((code) => {
+                      const used = binUniqueCountMap.get(code) || 0;
+                      const cap = getBinMaxCapacity(code, activeWarehouse);
+                      return (
+                        <option key={code} value={code}>
+                          Bin {code} ({used}/{cap}{used >= cap ? ' PENUH' : ''})
+                        </option>
+                      );
+                    })}
                   </select>
                 </div>
 
                 {/* Sisi Kanan */}
                 <div className="flex flex-wrap items-center gap-1.5 text-xs">
                   <span className="text-[10px] font-bold text-slate-800 dark:text-slate-200 bg-slate-200 dark:bg-slate-800 px-2 py-0.5 rounded">
-                    Kanan ({rackConfig.rightPrefix} - {rackConfig.primaryCount} Slot Utama):
+                    Kanan ({rackConfig.rightPrefix} - {rackConfig.primaryCount} Utama · Maks {rackConfig.rightMaxPalletsPerBin}):
                   </span>
                   {rackConfig.slotsBPrimary.map((code) => (
                     <button
@@ -496,11 +578,15 @@ export const PalletInputForm: React.FC<PalletInputFormProps> = ({
                     className="text-xs font-mono bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded px-2 py-0.5 text-slate-700 dark:text-slate-300 focus:outline-none"
                   >
                     <option value="">Pilih {rackConfig.rightPrefix} (1-{rackConfig.rightCount})...</option>
-                    {rackConfig.slotsB.map((code) => (
-                      <option key={code} value={code}>
-                        Bin {code}
-                      </option>
-                    ))}
+                    {rackConfig.slotsB.map((code) => {
+                      const used = binUniqueCountMap.get(code) || 0;
+                      const cap = getBinMaxCapacity(code, activeWarehouse);
+                      return (
+                        <option key={code} value={code}>
+                          Bin {code} ({used}/{cap}{used >= cap ? ' PENUH' : ''})
+                        </option>
+                      );
+                    })}
                   </select>
                 </div>
               </div>

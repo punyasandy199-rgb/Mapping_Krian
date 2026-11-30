@@ -5,7 +5,11 @@ import {
   MasterWarehouse,
   DEFAULT_MASTER_WAREHOUSES,
   computePalletStockStatus,
-  resolvePalletWarehouseLocation
+  resolvePalletWarehouseLocation,
+  resolveWarehouseForBin,
+  getBinMaxCapacity,
+  isPalletPendingBinPlot,
+  mapGroupToCanonicalWarehouse
 } from '../types/warehouse';
 import { QrCodeRenderer } from './QrCodeRenderer';
 import { BarcodeRenderer } from './BarcodeRenderer';
@@ -28,7 +32,11 @@ import {
   GripVertical,
   ArrowUp,
   ArrowDown,
-  CheckCircle2
+  CheckCircle2,
+  Edit3,
+  Save,
+  ArrowRightLeft,
+  AlertTriangle
 } from 'lucide-react';
 
 interface BinDetailModalProps {
@@ -44,6 +52,8 @@ interface BinDetailModalProps {
   onReorderPallets?: (orderedRecords: PalletRecord[]) => Promise<void> | void;
   onProcessOutbound?: (palletIds: string[], destination: string, petugas?: string) => Promise<void> | void;
   onRestoreOutbound?: (palletIds: string[]) => Promise<void> | void;
+  onPlotPendingPallet?: (record: PalletRecord, targetBin: string) => Promise<void> | void;
+  onUpdateMasterWarehouse?: (updatedWarehouse: MasterWarehouse) => void;
 }
 
 export const BinDetailModal: React.FC<BinDetailModalProps> = ({
@@ -58,7 +68,9 @@ export const BinDetailModal: React.FC<BinDetailModalProps> = ({
   onPrintManifest,
   onReorderPallets,
   onProcessOutbound,
-  onRestoreOutbound
+  onRestoreOutbound,
+  onPlotPendingPallet,
+  onUpdateMasterWarehouse
 }) => {
   const [isPrintManifestOpen, setIsPrintManifestOpen] = useState(false);
   const [isDownloadingPdf, setIsDownloadingPdf] = useState(false);
@@ -66,16 +78,21 @@ export const BinDetailModal: React.FC<BinDetailModalProps> = ({
   const [dragOverId, setDragOverId] = useState<string | null>(null);
   const [isReordering, setIsReordering] = useState(false);
   const [reorderSuccessMsg, setReorderSuccessMsg] = useState<string | null>(null);
+  const [isEditingCap, setIsEditingCap] = useState(false);
+  const [capInput, setCapInput] = useState('');
+  const [plottingId, setPlottingId] = useState<string | null>(null);
 
   if (!isOpen || !binCode) return null;
 
+  const upperBin = binCode.trim().toUpperCase();
+  const binWarehouse = resolveWarehouseForBin(upperBin, masterWarehouses, null);
   const resolvedWarehouseLabel =
     warehouseLabel?.trim().toUpperCase() ||
-    (binCode.trim().toUpperCase().startsWith('6') ? 'GUDANG 06' : 'GUDANG 05');
+    (binWarehouse ? `${binWarehouse.namaGudang.toUpperCase()} · ${binWarehouse.locationGroup.toUpperCase()}` : 'GUDANG 05');
 
-  // Filter and sort all items stored in this Bin:
+  // Filter and sort all items stored in this Bin (exclude pendingBinPlot):
   const rawBinRecords = records.filter(
-    (r) => r.lokasiBin.toUpperCase() === binCode.toUpperCase()
+    (r) => !isPalletPendingBinPlot(r) && (r.lokasiBin || '').trim().toUpperCase() === upperBin
   );
   const itemsInBin = sortBinRecordsByLoadingOrder(rawBinRecords);
   const activeItems = itemsInBin.filter((r) => r.status !== 'OUT');
@@ -83,6 +100,81 @@ export const BinDetailModal: React.FC<BinDetailModalProps> = ({
 
   const totalActiveQty = activeItems.reduce((sum, item) => sum + (Number(item.qtyPallet) || 0), 0);
   const uniqueActivePallets = new Set(activeItems.map((item) => item.nomorPallet || item.id)).size;
+  const maxCap = getBinMaxCapacity(upperBin, binWarehouse);
+  const isOver = uniqueActivePallets > maxCap;
+  const isFull = uniqueActivePallets === maxCap;
+  const sisaSlot = Math.max(0, maxCap - uniqueActivePallets);
+  const hasBinOverride = Boolean(
+    binWarehouse?.binCapacityOverrides &&
+      Object.keys(binWarehouse.binCapacityOverrides).some(
+        (k) => k.trim().toUpperCase() === upperBin
+      )
+  );
+
+  const canonicalWhForBin = mapGroupToCanonicalWarehouse(binWarehouse?.locationGroup);
+  const pendingIncomingForBinGroup = records.filter(
+    (r) =>
+      r.status !== 'OUT' &&
+      isPalletPendingBinPlot(r) &&
+      resolvePalletWarehouseLocation(r, masterWarehouses) === canonicalWhForBin
+  );
+
+  const handleSaveBinCapOverride = () => {
+    if (!onUpdateMasterWarehouse || !binWarehouse) return;
+    const nextNum = Math.floor(Number(capInput));
+    if (!Number.isFinite(nextNum) || nextNum < 1 || nextNum > 100) return;
+    const nextOverrides: Record<string, number> = {
+      ...(binWarehouse.binCapacityOverrides || {}),
+      [upperBin]: nextNum
+    };
+    onUpdateMasterWarehouse({
+      ...binWarehouse,
+      binCapacityOverrides: nextOverrides
+    });
+    setIsEditingCap(false);
+    setReorderSuccessMsg(`Kapasitas Bin ${upperBin} diatur menjadi maks ${nextNum} Pallet.`);
+    setTimeout(() => setReorderSuccessMsg(null), 3500);
+  };
+
+  const handleResetBinCapOverride = () => {
+    if (!onUpdateMasterWarehouse || !binWarehouse) return;
+    const nextOverrides = { ...(binWarehouse.binCapacityOverrides || {}) };
+    Object.keys(nextOverrides).forEach((k) => {
+      if (k.trim().toUpperCase() === upperBin) {
+        delete nextOverrides[k];
+      }
+    });
+    onUpdateMasterWarehouse({
+      ...binWarehouse,
+      binCapacityOverrides: nextOverrides
+    });
+    setIsEditingCap(false);
+    setReorderSuccessMsg(`Kapasitas Bin ${upperBin} dikembalikan ke aturan default sisi.`);
+    setTimeout(() => setReorderSuccessMsg(null), 3500);
+  };
+
+  const handleQuickPlotToThisBin = async (pallet: PalletRecord) => {
+    if (!onPlotPendingPallet) return;
+    const alreadyInBin = activeItems.some(
+      (r) => (r.nomorPallet || '').trim().toUpperCase() === (pallet.nomorPallet || '').trim().toUpperCase()
+    );
+    if (!alreadyInBin && uniqueActivePallets >= maxCap) {
+      setReorderSuccessMsg(
+        `Bin ${upperBin} sudah penuh (${uniqueActivePallets}/${maxCap} Pallet). Naikkan kapasitas Bin atau pilih Bin lain.`
+      );
+      return;
+    }
+    try {
+      setPlottingId(pallet.id);
+      await onPlotPendingPallet(pallet, upperBin);
+      setReorderSuccessMsg(`Pallet ${pallet.nomorPallet} berhasil diplot masuk ke Bin ${upperBin}!`);
+      setTimeout(() => setReorderSuccessMsg(null), 3500);
+    } catch (err) {
+      console.error('Gagal plot pallet ke bin:', err);
+    } finally {
+      setPlottingId(null);
+    }
+  };
 
   const handleExportBin = () => {
     exportPalletsToCsv(itemsInBin, `muatan_bin_${binCode.replace('.', '_')}`);
@@ -169,15 +261,100 @@ export const BinDetailModal: React.FC<BinDetailModalProps> = ({
 
         {/* Top Summary Banner */}
         <div className="grid grid-cols-1 sm:grid-cols-4 gap-3 my-4">
-          <div className="p-3 bg-slate-50 dark:bg-slate-800/60 rounded-xl border border-slate-200 dark:border-slate-700">
-            <div className="text-[11px] font-semibold text-slate-500 uppercase flex items-center gap-1">
-              <Box className="w-3.5 h-3.5 text-blue-600" /> Pallet Sisa di Bin
+          <div
+            className={`p-3 rounded-xl border ${
+              isOver
+                ? 'bg-rose-50 dark:bg-rose-950/40 border-rose-300 dark:border-rose-800'
+                : isFull
+                ? 'bg-amber-50 dark:bg-amber-950/40 border-amber-300 dark:border-amber-800'
+                : 'bg-slate-50 dark:bg-slate-800/60 border-slate-200 dark:border-slate-700'
+            }`}
+          >
+            <div className="flex items-center justify-between gap-1">
+              <div className="text-[11px] font-semibold text-slate-500 uppercase flex items-center gap-1">
+                <Box className="w-3.5 h-3.5 text-blue-600" /> Kapasitas Bin
+              </div>
+              {onUpdateMasterWarehouse && binWarehouse && !isEditingCap && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setCapInput(String(maxCap));
+                    setIsEditingCap(true);
+                  }}
+                  className="p-1 rounded text-slate-400 hover:text-blue-600 hover:bg-white/70 dark:hover:bg-slate-800 cursor-pointer"
+                  title={`Atur kapasitas maksimal khusus Bin ${upperBin}`}
+                >
+                  <Edit3 className="w-3.5 h-3.5" />
+                </button>
+              )}
             </div>
-            <div className="text-xl font-bold font-mono text-slate-900 dark:text-white mt-0.5">
-              {uniqueActivePallets} <span className="text-xs font-normal text-slate-500">Pallet</span>
+            <div className="text-xl font-bold font-mono text-slate-900 dark:text-white mt-0.5 flex items-baseline gap-1.5">
+              <span>
+                {uniqueActivePallets} / {maxCap}
+              </span>
+              <span className="text-xs font-normal text-slate-500">Pallet</span>
             </div>
+            <div className="mt-1 flex flex-wrap items-center gap-1.5">
+              <span
+                className={`text-[10px] font-bold px-1.5 py-0.5 rounded ${
+                  isOver
+                    ? 'bg-rose-600 text-white'
+                    : isFull
+                    ? 'bg-amber-500 text-white'
+                    : 'bg-emerald-100 dark:bg-emerald-950 text-emerald-700 dark:text-emerald-300'
+                }`}
+              >
+                {isOver
+                  ? `OVER (+${uniqueActivePallets - maxCap})`
+                  : isFull
+                  ? 'PENUH'
+                  : `Sisa ${sisaSlot} slot`}
+              </span>
+              {hasBinOverride && (
+                <span className="text-[10px] font-semibold text-indigo-600 dark:text-indigo-400">
+                  Khusus
+                </span>
+              )}
+            </div>
+            {isEditingCap && (
+              <div className="mt-2 pt-2 border-t border-slate-200 dark:border-slate-700 flex items-center gap-1">
+                <input
+                  type="number"
+                  min={1}
+                  max={100}
+                  value={capInput}
+                  onChange={(e) => setCapInput(e.target.value)}
+                  className="w-14 text-xs font-mono font-bold bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-600 rounded px-1.5 py-1"
+                />
+                <button
+                  type="button"
+                  onClick={handleSaveBinCapOverride}
+                  className="p-1 rounded bg-blue-600 text-white hover:bg-blue-700 cursor-pointer"
+                  title="Simpan kapasitas Bin ini"
+                >
+                  <Save className="w-3.5 h-3.5" />
+                </button>
+                {hasBinOverride && (
+                  <button
+                    type="button"
+                    onClick={handleResetBinCapOverride}
+                    className="text-[10px] font-semibold px-1.5 py-1 rounded bg-slate-200 dark:bg-slate-700 text-slate-700 dark:text-slate-200 cursor-pointer"
+                    title="Reset ke aturan sisi default"
+                  >
+                    Default
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setIsEditingCap(false)}
+                  className="p-1 rounded text-slate-400 hover:text-slate-700 cursor-pointer"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            )}
             {pickedItems.length > 0 && (
-              <span className="text-[10px] text-amber-600 dark:text-amber-400 font-semibold block mt-0.5">
+              <span className="text-[10px] text-amber-600 dark:text-amber-400 font-semibold block mt-1">
                 {pickedItems.length} Pallet telah diambil
               </span>
             )}
@@ -220,6 +397,49 @@ export const BinDetailModal: React.FC<BinDetailModalProps> = ({
           <div className="mb-2 p-2.5 bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-300 dark:border-emerald-800 text-emerald-800 dark:text-emerald-200 rounded-xl text-xs font-semibold flex items-center gap-2">
             <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
             <span>{reorderSuccessMsg}</span>
+          </div>
+        )}
+
+        {/* Incoming Operan Siap Plot ke Bin ini */}
+        {onPlotPendingPallet && pendingIncomingForBinGroup.length > 0 && (
+          <div className="mb-3 p-3 rounded-xl bg-indigo-50/80 dark:bg-indigo-950/30 border border-indigo-200 dark:border-indigo-800 space-y-2">
+            <div className="flex items-center justify-between gap-2 text-xs">
+              <span className="font-extrabold text-indigo-950 dark:text-indigo-200 flex items-center gap-1.5">
+                <ArrowRightLeft className="w-3.5 h-3.5 text-indigo-600" />
+                Operan Masuk ke {canonicalWhForBin} Menunggu Plot ({pendingIncomingForBinGroup.length} Pallet)
+              </span>
+              {uniqueActivePallets >= maxCap && (
+                <span className="text-[10px] font-bold text-rose-600 flex items-center gap-1">
+                  <AlertTriangle className="w-3 h-3" /> Bin {upperBin} penuh
+                </span>
+              )}
+            </div>
+            <div className="space-y-1.5 max-h-32 overflow-y-auto pr-1">
+              {pendingIncomingForBinGroup.map((p) => (
+                <div
+                  key={p.id}
+                  className="bg-white dark:bg-slate-900 rounded-lg border border-indigo-200 dark:border-indigo-800 px-2.5 py-1.5 flex items-center justify-between gap-2 text-[11px]"
+                >
+                  <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                    <span className="font-mono font-bold px-1.5 py-0.5 rounded bg-amber-100 dark:bg-amber-950 text-amber-900 dark:text-amber-200">
+                      {p.nomorPallet}
+                    </span>
+                    <span className="font-semibold truncate max-w-[200px]">{p.namaBarang}</span>
+                    <span className="text-slate-500">
+                      ({p.qtyPallet} {p.unit} · Batch {p.noBatch || '-'})
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={plottingId === p.id}
+                    onClick={() => handleQuickPlotToThisBin(p)}
+                    className="px-2.5 py-1 rounded-md bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-[10px] shrink-0 disabled:opacity-50 cursor-pointer"
+                  >
+                    {plottingId === p.id ? 'Menyimpan...' : `Plot ke ${upperBin}`}
+                  </button>
+                </div>
+              ))}
+            </div>
           </div>
         )}
 

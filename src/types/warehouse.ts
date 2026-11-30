@@ -79,6 +79,9 @@ export interface MasterWarehouse {
   leftSlotCount?: number; // default 50
   rightSlotCount?: number; // default 50
   rightPrimaryCount?: number; // default 6
+  leftMaxPalletsPerBin?: number; // Maksimal isi pallet per 1 Bin sisi kiri (default 8)
+  rightMaxPalletsPerBin?: number; // Maksimal isi pallet per 1 Bin sisi kanan (default 6)
+  binCapacityOverrides?: Record<string, number>; // Aturan khusus kapasitas pallet per nomor Bin, mis: { '5A.1': 10 }
   keterangan?: string;
 }
 
@@ -198,6 +201,7 @@ export interface PalletRecord {
   lokasiBin: string; // 1x input applied to all rows in pallet
   lokasiGudang?: string; // 'Gd Krian' | 'SJA 3 (SJA Sukodono)' | 'Gd 137'
   gudangAsal?: string; // Asal awal stock (mis: 'SJA 3 (SJA Sukodono)')
+  pendingBinPlot?: boolean; // true jika pallet baru dioper ke gudang tujuan & menunggu diplot ke nomor Bin
   operHistory?: WarehouseTransferEntry[]; // Riwayat oper gudang (maks. 2x: SJA 3 -> Gd 137/Krian -> SJA 3)
   statusQc?: PalletQcStatus; // Status pallet (OK | BO | HOLD), data lama otomatis dianggap 'OK'
   keterangan?: string;
@@ -478,7 +482,9 @@ export const DEFAULT_MASTER_WAREHOUSES: MasterWarehouse[] = [
     leftSlotCount: 50,
     rightSlotCount: 50,
     rightPrimaryCount: 6,
-    keterangan: 'Denah Gudang 5 (50 Slot 5A & 5B)'
+    leftMaxPalletsPerBin: 8,
+    rightMaxPalletsPerBin: 6,
+    keterangan: 'Denah Gudang 5 (50 Slot 5A & 5B · Kiri 8 Pallet/Bin, Kanan 6 Pallet/Bin)'
   },
   {
     id: 'wh-krian-06',
@@ -492,7 +498,25 @@ export const DEFAULT_MASTER_WAREHOUSES: MasterWarehouse[] = [
     leftSlotCount: 50,
     rightSlotCount: 50,
     rightPrimaryCount: 6,
-    keterangan: 'Peta Gudang 6 (50 Slot 6A & 6B)'
+    leftMaxPalletsPerBin: 8,
+    rightMaxPalletsPerBin: 6,
+    keterangan: 'Peta Gudang 6 (50 Slot 6A & 6B · Kiri 8 Pallet/Bin, Kanan 6 Pallet/Bin)'
+  },
+  {
+    id: 'wh-sja3-01',
+    locationGroup: 'SJA 3',
+    kodeGudang: 'GD-SJA3',
+    namaGudang: 'Gudang SJA 3',
+    subtitle: 'Denah Rak S3A & S3B · Area SJA 3 Sukodono',
+    status: 'ACTIVE',
+    rackLeftPrefix: 'S3A',
+    rackRightPrefix: 'S3B',
+    leftSlotCount: 50,
+    rightSlotCount: 50,
+    rightPrimaryCount: 6,
+    leftMaxPalletsPerBin: 8,
+    rightMaxPalletsPerBin: 6,
+    keterangan: 'Area SJA 3 Sukodono (Input Awal & Transit Oper Gudang)'
   }
 ];
 
@@ -502,6 +526,8 @@ export interface WarehouseRackConfig {
   leftCount: number;
   rightCount: number;
   primaryCount: number;
+  leftMaxPalletsPerBin: number;
+  rightMaxPalletsPerBin: number;
   slotsA: string[];
   slotsB: string[];
   slotsBPrimary: string[];
@@ -514,6 +540,8 @@ export function getWarehouseRackSlots(warehouse?: MasterWarehouse | null): Wareh
   const leftCount = Math.max(1, Math.min(200, Number(warehouse?.leftSlotCount) || 50));
   const rightCount = Math.max(1, Math.min(200, Number(warehouse?.rightSlotCount) || 50));
   const primaryCount = Math.max(1, Math.min(rightCount, Number(warehouse?.rightPrimaryCount) || 6));
+  const leftMaxPalletsPerBin = Math.max(1, Math.min(100, Number(warehouse?.leftMaxPalletsPerBin) || 8));
+  const rightMaxPalletsPerBin = Math.max(1, Math.min(100, Number(warehouse?.rightMaxPalletsPerBin) || 6));
 
   const slotsA = Array.from({ length: leftCount }, (_, i) => `${leftPrefix}.${i + 1}`);
   const slotsB = Array.from({ length: rightCount }, (_, i) => `${rightPrefix}.${i + 1}`);
@@ -525,11 +553,71 @@ export function getWarehouseRackSlots(warehouse?: MasterWarehouse | null): Wareh
     leftCount,
     rightCount,
     primaryCount,
+    leftMaxPalletsPerBin,
+    rightMaxPalletsPerBin,
     slotsA,
     slotsB,
     slotsBPrimary,
     allSlots: [...slotsA, ...slotsB]
   };
+}
+
+export function isPalletPendingBinPlot(
+  record?: Pick<PalletRecord, 'lokasiBin' | 'pendingBinPlot'> | null
+): boolean {
+  if (!record) return false;
+  return Boolean(record.pendingBinPlot) || (record.lokasiBin || '').trim().toUpperCase() === 'BELUM PLOT';
+}
+
+export function getBinMaxCapacity(
+  binCode: string,
+  warehouse?: MasterWarehouse | null
+): number {
+  const upperBin = (binCode || '').trim().toUpperCase();
+  const overrides = warehouse?.binCapacityOverrides;
+  if (overrides && upperBin) {
+    const exact = overrides[upperBin];
+    if (typeof exact === 'number' && Number.isFinite(exact) && exact > 0) {
+      return Math.floor(exact);
+    }
+    const caseInsensitiveKey = Object.keys(overrides).find(
+      (k) => k.trim().toUpperCase() === upperBin
+    );
+    if (caseInsensitiveKey) {
+      const val = Number(overrides[caseInsensitiveKey]);
+      if (Number.isFinite(val) && val > 0) return Math.floor(val);
+    }
+  }
+
+  const cfg = getWarehouseRackSlots(warehouse);
+  const prefix = upperBin.split('.')[0];
+  if (prefix && prefix === cfg.rightPrefix) {
+    return cfg.rightMaxPalletsPerBin;
+  }
+  if (prefix && prefix === cfg.leftPrefix) {
+    return cfg.leftMaxPalletsPerBin;
+  }
+  if (prefix && prefix.endsWith('B')) {
+    return cfg.rightMaxPalletsPerBin;
+  }
+  return cfg.leftMaxPalletsPerBin;
+}
+
+export function countUniqueActivePalletsInBin(
+  records: PalletRecord[],
+  binCode: string
+): number {
+  const upperBin = (binCode || '').trim().toUpperCase();
+  if (!upperBin || upperBin === 'BELUM PLOT') return 0;
+  const set = new Set<string>();
+  records.forEach((r) => {
+    if (r.status === 'OUT' || isPalletPendingBinPlot(r)) return;
+    if ((r.lokasiBin || '').trim().toUpperCase() === upperBin) {
+      const key = (r.nomorPallet || '').trim().toUpperCase() || r.id;
+      set.add(key);
+    }
+  });
+  return set.size;
 }
 
 export function resolveWarehouseForBin(
@@ -538,6 +626,9 @@ export function resolveWarehouseForBin(
   fallback?: MasterWarehouse | null
 ): MasterWarehouse | null {
   const upperBin = (binCode || '').trim().toUpperCase();
+  if (!upperBin || upperBin === 'BELUM PLOT') {
+    return fallback || warehouses[0] || DEFAULT_MASTER_WAREHOUSES[0];
+  }
   const prefix = upperBin.split('.')[0];
   if (prefix) {
     const matched = warehouses.find((w) => {

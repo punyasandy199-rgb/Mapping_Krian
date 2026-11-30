@@ -5,7 +5,10 @@ import {
   WarehouseLocationGroup,
   WAREHOUSE_LOCATION_GROUPS,
   PalletRecord,
-  getWarehouseRackSlots
+  getWarehouseRackSlots,
+  isPalletPendingBinPlot,
+  resolvePalletWarehouseLocation,
+  mapGroupToCanonicalWarehouse
 } from '../types/warehouse';
 import {
   MapPin,
@@ -43,7 +46,17 @@ type MaintenanceTarget = {
   description: string;
 } | null;
 
-function isRecordInWarehouse(record: PalletRecord, wh: MasterWarehouse): boolean {
+function isRecordInWarehouse(
+  record: PalletRecord,
+  wh: MasterWarehouse,
+  allWarehouses: MasterWarehouse[]
+): boolean {
+  if (isPalletPendingBinPlot(record)) {
+    return (
+      resolvePalletWarehouseLocation(record, allWarehouses) ===
+      mapGroupToCanonicalWarehouse(wh.locationGroup)
+    );
+  }
   const prefix = (record.lokasiBin || '').trim().toUpperCase().split('.')[0];
   const left = (wh.rackLeftPrefix || '').trim().toUpperCase();
   const right = (wh.rackRightPrefix || '').trim().toUpperCase();
@@ -70,9 +83,9 @@ export const LocationPortalView: React.FC<LocationPortalViewProps> = ({
     { defaultDetail: string; maintenanceDesc: string }
   > = {
     'SJA 3': {
-      defaultDetail: 'Area Produksi & Gudang SJA 3 (Menyusul)',
+      defaultDetail: 'Area Produksi & Gudang SJA 3 · Sukodono',
       maintenanceDesc:
-        'Modul Monitoring Produk IC untuk lokasi SJA 3 saat ini masih dalam tahap pemeliharaan dan integrasi gudang (Under Maintenance). Anda dapat menambahkan atau mengaktifkan sub-gudang SJA 3 melalui User Management → Tab Gudang.'
+        'Modul Monitoring Produk IC untuk lokasi SJA 3 saat ini sedang dalam pemeliharaan. Anda dapat mengaktifkan sub-gudang SJA 3 melalui User Management → Tab Gudang.'
     },
     'Gd. 137': {
       defaultDetail: 'Area Gudang 137 (Menyusul)',
@@ -90,14 +103,18 @@ export const LocationPortalView: React.FC<LocationPortalViewProps> = ({
   const warehouseStatsMap = useMemo(() => {
     const map = new Map<
       string,
-      { activePallets: number; totalBoxes: number; activeBins: number }
+      { activePallets: number; totalBoxes: number; activeBins: number; pendingPlot: number }
     >();
     masterWarehouses.forEach((wh) => {
       const whRecords = records.filter(
-        (r) => r.status !== 'OUT' && isRecordInWarehouse(r, wh)
+        (r) => r.status !== 'OUT' && isRecordInWarehouse(r, wh, masterWarehouses)
       );
+      const pendingPlot = whRecords.filter((r) => isPalletPendingBinPlot(r)).length;
       const activeBins = new Set(
-        whRecords.map((r) => (r.lokasiBin || '').trim().toUpperCase())
+        whRecords
+          .filter((r) => !isPalletPendingBinPlot(r))
+          .map((r) => (r.lokasiBin || '').trim().toUpperCase())
+          .filter(Boolean)
       ).size;
       const totalBoxes = whRecords.reduce(
         (sum, r) => sum + (Number(r.qtyPallet) || 0),
@@ -106,7 +123,8 @@ export const LocationPortalView: React.FC<LocationPortalViewProps> = ({
       map.set(wh.id, {
         activePallets: whRecords.length,
         totalBoxes,
-        activeBins
+        activeBins,
+        pendingPlot
       });
     });
     return map;
@@ -213,15 +231,26 @@ export const LocationPortalView: React.FC<LocationPortalViewProps> = ({
                 const isActive = activeSubWarehouses.length > 0;
 
                 if (isActive) {
-                  const groupRecordsCount = records.filter((r) =>
-                    groupWarehouses.some((wh) => isRecordInWarehouse(r, wh))
+                  const canonicalGroupWh = mapGroupToCanonicalWarehouse(group);
+                  const groupRecordsCount = records.filter(
+                    (r) =>
+                      groupWarehouses.some((wh) => isRecordInWarehouse(r, wh, masterWarehouses)) ||
+                      (isPalletPendingBinPlot(r) &&
+                        resolvePalletWarehouseLocation(r, masterWarehouses) === canonicalGroupWh)
+                  ).length;
+                  const groupPendingCount = records.filter(
+                    (r) =>
+                      r.status !== 'OUT' &&
+                      isPalletPendingBinPlot(r) &&
+                      resolvePalletWarehouseLocation(r, masterWarehouses) === canonicalGroupWh
                   ).length;
                   const groupActiveBinsCount = new Set(
                     records
                       .filter(
                         (r) =>
                           r.status !== 'OUT' &&
-                          groupWarehouses.some((wh) => isRecordInWarehouse(r, wh))
+                          !isPalletPendingBinPlot(r) &&
+                          groupWarehouses.some((wh) => isRecordInWarehouse(r, wh, masterWarehouses))
                       )
                       .map((r) => (r.lokasiBin || '').toUpperCase())
                   ).size;
@@ -252,6 +281,11 @@ export const LocationPortalView: React.FC<LocationPortalViewProps> = ({
                         <p className="text-xs text-blue-100/90 mt-2">
                           {activeSubWarehouses.map((w) => w.namaGudang).join(' · ')}
                         </p>
+                        {groupPendingCount > 0 && (
+                          <div className="mt-2 inline-block px-2.5 py-1 rounded-lg bg-amber-400/25 border border-amber-200/40 text-[11px] font-bold text-amber-100">
+                            {groupPendingCount} Operan Siap Plot Bin
+                          </div>
+                        )}
                       </div>
 
                       <div className="mt-6 pt-4 border-t border-white/20 flex items-center justify-between gap-2">
@@ -395,7 +429,8 @@ export const LocationPortalView: React.FC<LocationPortalViewProps> = ({
                   const stats = warehouseStatsMap.get(wh.id) || {
                     activePallets: 0,
                     totalBoxes: 0,
-                    activeBins: 0
+                    activeBins: 0,
+                    pendingPlot: 0
                   };
                   const isWhActive = wh.status === 'ACTIVE';
                   const isGudang6 =

@@ -25,7 +25,9 @@ import {
   getWarehouseRackSlots,
   resolveWarehouseForBin,
   mapGroupToCanonicalWarehouse,
-  resolvePalletQcStatus
+  resolvePalletQcStatus,
+  isSukodonoDestination,
+  isPalletPendingBinPlot
 } from './types/warehouse';
 import { PalletInputForm } from './components/PalletInputForm';
 import { BarcodeResultsView } from './components/BarcodeResultsView';
@@ -1957,11 +1959,25 @@ export default function App() {
     };
 
     const linkedSet = new Set(stampedSurat.palletIds || []);
+    const sjDestLabel =
+      stampedSurat.ruteTujuanKode || stampedSurat.ruteTujuanNama || '';
+    const sjDestIsSukodono = isSukodonoDestination(sjDestLabel);
     const palletsToPersist: PalletRecord[] = [];
     records.forEach((r) => {
       if (linkedSet.has(r.id)) {
+        const shouldMarkForwardedOut =
+          r.status !== 'OUT' ||
+          (isSukodonoDestination(r.tujuanPengambilan) && Boolean(sjDestLabel) && !sjDestIsSukodono);
         palletsToPersist.push({
           ...r,
+          ...(shouldMarkForwardedOut
+            ? {
+                status: 'OUT' as const,
+                tujuanPengambilan: sjDestLabel || r.tujuanPengambilan,
+                tanggalPengambilan: r.tanggalPengambilan || nowIso,
+                pendingBinPlot: false
+              }
+            : {}),
           suratJalanId: stampedSurat.id,
           noSuratJalan: stampedSurat.noSuratJalan,
           updatedAt: nowIso,
@@ -2122,6 +2138,7 @@ export default function App() {
         batches: allBatches,
         lokasiBin: lokasiBin.trim().toUpperCase(),
         lokasiGudang: canonicalWarehouse,
+        gudangAsal: canonicalWarehouse,
         keterangan: row.keterangan?.trim() || '',
         submittedAt: rowTimestamp
       };
@@ -2175,6 +2192,18 @@ export default function App() {
     });
     await updatePalletRecord(stampedRecord);
     setLocalMutationVersion((v) => v + 1);
+  };
+
+  const handlePlotPendingPallet = async (record: PalletRecord, targetBin: string) => {
+    const cleanBin = targetBin.trim().toUpperCase();
+    if (!cleanBin || cleanBin === 'BELUM PLOT') return;
+    await handleUpdateRecord({
+      ...record,
+      lokasiBin: cleanBin,
+      pendingBinPlot: false,
+      binOrder: undefined,
+      lastUpdateAction: `Plot ke Bin ${cleanBin}`
+    });
   };
 
   const handleReorderPallets = async (orderedPallets: PalletRecord[]) => {
@@ -3040,7 +3069,7 @@ export default function App() {
                   const isCurrent = wh.id === activeWarehouse.id;
                   const isMaintenance = wh.status !== 'ACTIVE';
                   const activePalletCount = records.filter((r) => {
-                    if (r.status === 'OUT') return false;
+                    if (r.status === 'OUT' || isPalletPendingBinPlot(r)) return false;
                     const prefix = (r.lokasiBin || '').trim().toUpperCase().split('.')[0];
                     return prefix === cfg.leftPrefix || prefix === cfg.rightPrefix;
                   }).length;
@@ -3141,6 +3170,7 @@ export default function App() {
             <div className="space-y-6">
               <PalletInputForm
                 masterItems={masterItems}
+                records={records}
                 activeWarehouse={activeWarehouse}
                 onOpenMasterDatabase={() => openMasterModal('barang')}
                 onOpenBinDetail={handleOpenBinDetail}
@@ -3177,9 +3207,11 @@ export default function App() {
             <WarehouseBinViewer
               records={records}
               activeWarehouse={activeWarehouse}
+              masterWarehouses={masterWarehouses}
               onSelectBin={(binCode) => {
                 handleOpenBinDetail(binCode);
               }}
+              onPlotPendingPallet={handlePlotPendingPallet}
             />
           )}
 
@@ -3210,6 +3242,7 @@ export default function App() {
               masterRoutes={masterRoutes}
               masterVendors={masterVendors}
               masterTariffs={masterTariffs}
+              masterWarehouses={masterWarehouses}
               suratJalanHistory={suratJalanHistory}
               blacklistRecords={blacklistRecords}
               onSaveSuratJalan={handleSaveSuratJalan}
@@ -3400,6 +3433,8 @@ export default function App() {
         onReorderPallets={handleReorderPallets}
         onProcessOutbound={handleProcessOutbound}
         onRestoreOutbound={handleRestoreOutbound}
+        onPlotPendingPallet={handlePlotPendingPallet}
+        onUpdateMasterWarehouse={handleUpdateMasterWarehouse}
         onPrintManifest={(binCode: string) => {
           setIsBinModalOpen(false);
           setSelectedBinForModal(binCode);

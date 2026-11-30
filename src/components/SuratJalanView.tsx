@@ -5,9 +5,13 @@ import {
   MasterRoute,
   MasterVendor,
   MasterRouteTariff,
+  MasterWarehouse,
+  DEFAULT_MASTER_WAREHOUSES,
   SuratJalanRecord,
   SuratJalanItemLine,
-  BlacklistRecord
+  BlacklistRecord,
+  isSukodonoDestination,
+  resolvePalletWarehouseLocation
 } from '../types/warehouse';
 import {
   FileText,
@@ -66,6 +70,7 @@ interface SuratJalanViewProps {
   masterRoutes: MasterRoute[];
   masterVendors: MasterVendor[];
   masterTariffs?: MasterRouteTariff[];
+  masterWarehouses?: MasterWarehouse[];
   suratJalanHistory: SuratJalanRecord[];
   blacklistRecords?: BlacklistRecord[];
   onSaveSuratJalan: (record: SuratJalanRecord) => Promise<void>;
@@ -132,10 +137,11 @@ interface VehicleNopolHistoryEntry {
   }[];
 }
 
-// Helper to extract Gudang number from lokasiBin (e.g., "5A.1" -> "5", "GUDANG 3-A1" -> "3")
+// Helper to extract Gudang key from lokasiBin (e.g., "5A.1" -> "5", "S3A.1" -> "SJA 3", "GUDANG 3-A1" -> "3")
 function extractGudangNumber(lokasiBin: string): string | null {
   const raw = (lokasiBin || '').trim().toUpperCase();
-  if (!raw) return null;
+  if (!raw || raw === 'BELUM PLOT') return null;
+  if (/^(S3[AB]|SJA\s*3)\b/.test(raw)) return 'SJA 3';
   const explicitMatch = raw.match(/(?:GUDANG|GDG|G)\s*(\d+)/);
   if (explicitMatch?.[1]) return explicitMatch[1];
   const leadingMatch = raw.match(/^(\d+)/);
@@ -258,6 +264,7 @@ export const SuratJalanView: React.FC<SuratJalanViewProps> = ({
   masterRoutes,
   masterVendors,
   masterTariffs = [],
+  masterWarehouses = DEFAULT_MASTER_WAREHOUSES,
   suratJalanHistory,
   blacklistRecords = [],
   onSaveSuratJalan,
@@ -720,34 +727,59 @@ export const SuratJalanView: React.FC<SuratJalanViewProps> = ({
     return ids;
   }, [suratJalanHistory]);
 
+  const isOperSukodonoTransit = (rec: PalletRecord): boolean => {
+    if (rec.status === 'OUT' && isSukodonoDestination(rec.tujuanPengambilan)) {
+      return true;
+    }
+    if (
+      rec.status !== 'OUT' &&
+      (rec.operHistory?.length || 0) > 0 &&
+      resolvePalletWarehouseLocation(rec, masterWarehouses) === 'SJA 3 (SJA Sukodono)'
+    ) {
+      return true;
+    }
+    return false;
+  };
+
   // Base outbound pallets matching destination & date (pallet yang sudah diambil/punya SJ langsung dihilangkan)
+  // Juga menyertakan pallet hasil oper dari Gd Krian / Gd 137 ke SJA 3 (Sukodono) agar bisa langsung diteruskan ke SJA Karawang, SJA Sepanjang, SJA Semarang
   const baseOutboundPallets = useMemo(() => {
     const targetKode = ruteTujuanObj ? ruteTujuanObj.kodeLokasi.toLowerCase().trim() : '';
+    const targetIsSukodono = isSukodonoDestination(targetKode);
 
     return records.filter((rec) => {
-      if (rec.status !== 'OUT') return false;
-
-      // Hilangkan pallet yang sudah diambil / sudah masuk Surat Jalan
+      // Hilangkan pallet yang sudah masuk Surat Jalan
       if (rec.suratJalanId || rec.noSuratJalan || assignedPalletIdsFromHistory.has(rec.id)) {
         return false;
       }
 
+      const transitOper = isOperSukodonoTransit(rec);
+      if (rec.status !== 'OUT' && !transitOper) return false;
+
       if (targetKode) {
         const recTujuan = (rec.tujuanPengambilan || '').toLowerCase().trim();
-        const matchDest = recTujuan.includes(targetKode) || targetKode.includes(recTujuan);
-        if (!matchDest) return false;
+        const matchDirect =
+          rec.status === 'OUT' &&
+          Boolean(recTujuan) &&
+          (recTujuan.includes(targetKode) || targetKode.includes(recTujuan));
+        const matchForwardTransit = transitOper && !targetIsSukodono;
+        if (!matchDirect && !matchForwardTransit) return false;
       }
 
-      if (filterByDate && rec.tanggalPengambilan) {
-        const recDate = rec.tanggalPengambilan.split('T')[0];
-        if (recDate !== tanggalInput) return false;
+      if (filterByDate) {
+        const lastOperDate =
+          rec.operHistory && rec.operHistory.length > 0
+            ? rec.operHistory[rec.operHistory.length - 1].tanggalOper
+            : undefined;
+        const refDate = rec.tanggalPengambilan || lastOperDate;
+        if (refDate && refDate.split('T')[0] !== tanggalInput) return false;
       }
 
       return true;
     });
-  }, [records, ruteTujuanObj, filterByDate, tanggalInput, assignedPalletIdsFromHistory]);
+  }, [records, ruteTujuanObj, filterByDate, tanggalInput, assignedPalletIdsFromHistory, masterWarehouses]);
 
-  // Available Gudang options (Gudang 1-5 + any detected Gudang from outbound pallets)
+  // Available Gudang options (Gudang 1-5 + SJA 3 + any detected Gudang from outbound pallets)
   const gudangFilterOptions = useMemo(() => {
     const counts: Record<string, number> = {};
     let hasOther = false;
@@ -763,19 +795,29 @@ export const SuratJalanView: React.FC<SuratJalanViewProps> = ({
       }
     });
 
-    const gudangNums = new Set<string>(['1', '2', '3', '4', '5', ...Object.keys(counts)]);
-    const options = Array.from(gudangNums)
-      .sort((a, b) => Number(a) - Number(b))
-      .map((num) => ({
-        value: num,
-        label: counts[num] ? `Gudang ${num} (${counts[num]} pallet)` : `Gudang ${num}`,
-        count: counts[num] || 0
-      }));
+    const gudangKeys = new Set<string>(['1', '2', '3', '4', '5', '6', 'SJA 3', ...Object.keys(counts)]);
+    const options = Array.from(gudangKeys)
+      .sort((a, b) => {
+        const na = Number(a);
+        const nb = Number(b);
+        if (!isNaN(na) && !isNaN(nb)) return na - nb;
+        if (!isNaN(na)) return -1;
+        if (!isNaN(nb)) return 1;
+        return a.localeCompare(b);
+      })
+      .map((key) => {
+        const baseName = key === 'SJA 3' ? 'Gudang SJA 3' : `Gudang ${key}`;
+        return {
+          value: key,
+          label: counts[key] ? `${baseName} (${counts[key]} pallet)` : baseName,
+          count: counts[key] || 0
+        };
+      });
 
     if (hasOther) {
       options.push({
         value: 'LAINNYA',
-        label: `Lainnya (${otherCount} pallet)`,
+        label: `Lainnya / Belum Plot (${otherCount} pallet)`,
         count: otherCount
       });
     }
@@ -3132,7 +3174,14 @@ export const SuratJalanView: React.FC<SuratJalanViewProps> = ({
                               </td>
                             )}
                             <td className="py-2.5 px-3 font-mono font-bold text-slate-900 dark:text-slate-100">
-                              {pallet.nomorPallet}
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <span>{pallet.nomorPallet}</span>
+                                {isOperSukodonoTransit(pallet) && (
+                                  <span className="font-sans text-[10px] font-bold px-1.5 py-0.5 rounded bg-indigo-100 dark:bg-indigo-950 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800 whitespace-nowrap">
+                                    Operan SJA 3 &rarr; Siap Teruskan
+                                  </span>
+                                )}
+                              </div>
                             </td>
                             <td className="py-2.5 px-3 font-mono font-semibold text-blue-600 dark:text-blue-400">
                               {pallet.kodeItem}
@@ -3188,15 +3237,20 @@ export const SuratJalanView: React.FC<SuratJalanViewProps> = ({
                               {totalBeratRow.toLocaleString('id-ID')} Kg
                             </td>
                             <td className="py-2.5 px-3 text-slate-500 text-[11px]">
-                              {pallet.tanggalPengambilan
-                                ? new Date(pallet.tanggalPengambilan).toLocaleString('id-ID', {
-                                    day: '2-digit',
-                                    month: '2-digit',
-                                    year: 'numeric',
-                                    hour: '2-digit',
-                                    minute: '2-digit'
-                                  })
-                                : '-'}
+                              {(() => {
+                                const ts =
+                                  pallet.tanggalPengambilan ||
+                                  pallet.operHistory?.[pallet.operHistory.length - 1]?.tanggalOper;
+                                return ts
+                                  ? new Date(ts).toLocaleString('id-ID', {
+                                      day: '2-digit',
+                                      month: '2-digit',
+                                      year: 'numeric',
+                                      hour: '2-digit',
+                                      minute: '2-digit'
+                                    })
+                                  : '-';
+                              })()}
                             </td>
                           </tr>
                         );

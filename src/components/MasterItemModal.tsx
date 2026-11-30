@@ -342,6 +342,11 @@ export const MasterItemModal: React.FC<MasterItemModalProps> = ({
   const [whLeftCount, setWhLeftCount] = useState('50');
   const [whRightCount, setWhRightCount] = useState('50');
   const [whPrimaryCount, setWhPrimaryCount] = useState('6');
+  const [whLeftMaxPerBin, setWhLeftMaxPerBin] = useState('8');
+  const [whRightMaxPerBin, setWhRightMaxPerBin] = useState('6');
+  const [whBinOverrides, setWhBinOverrides] = useState<Record<string, number>>({});
+  const [whOverrideBinInput, setWhOverrideBinInput] = useState('');
+  const [whOverrideCapInput, setWhOverrideCapInput] = useState('');
   const [whKeterangan, setWhKeterangan] = useState('');
   const [whError, setWhError] = useState('');
 
@@ -824,6 +829,11 @@ export const MasterItemModal: React.FC<MasterItemModalProps> = ({
     setWhLeftCount('50');
     setWhRightCount('50');
     setWhPrimaryCount('6');
+    setWhLeftMaxPerBin('8');
+    setWhRightMaxPerBin('6');
+    setWhBinOverrides({});
+    setWhOverrideBinInput('');
+    setWhOverrideCapInput('');
     setWhKeterangan('');
     setWhError('');
     setIsWarehouseFormOpen(true);
@@ -841,9 +851,42 @@ export const MasterItemModal: React.FC<MasterItemModalProps> = ({
     setWhLeftCount(String(wh.leftSlotCount ?? 50));
     setWhRightCount(String(wh.rightSlotCount ?? 50));
     setWhPrimaryCount(String(wh.rightPrimaryCount ?? 6));
+    setWhLeftMaxPerBin(String(wh.leftMaxPalletsPerBin ?? 8));
+    setWhRightMaxPerBin(String(wh.rightMaxPalletsPerBin ?? 6));
+    setWhBinOverrides({ ...(wh.binCapacityOverrides || {}) });
+    setWhOverrideBinInput('');
+    setWhOverrideCapInput('');
     setWhKeterangan(wh.keterangan || '');
     setWhError('');
     setIsWarehouseFormOpen(true);
+  };
+
+  const handleAddBinOverride = () => {
+    const binKey = whOverrideBinInput.trim().toUpperCase();
+    const capNum = parseInt(whOverrideCapInput, 10);
+    if (!binKey) {
+      setWhError('Masukkan nomor Bin terlebih dahulu (contoh: 5A.1 atau 5B.2).');
+      return;
+    }
+    if (isNaN(capNum) || capNum < 1 || capNum > 100) {
+      setWhError('Kapasitas Bin harus angka antara 1 s/d 100 pallet.');
+      return;
+    }
+    setWhError('');
+    setWhBinOverrides((prev) => ({
+      ...prev,
+      [binKey]: capNum
+    }));
+    setWhOverrideBinInput('');
+    setWhOverrideCapInput('');
+  };
+
+  const handleRemoveBinOverride = (binKey: string) => {
+    setWhBinOverrides((prev) => {
+      const next = { ...prev };
+      delete next[binKey];
+      return next;
+    });
   };
 
   const handleSubmitWarehouse = (e: React.FormEvent) => {
@@ -864,6 +907,8 @@ export const MasterItemModal: React.FC<MasterItemModalProps> = ({
     const leftCount = Math.max(1, Math.min(200, parseInt(whLeftCount, 10) || 50));
     const rightCount = Math.max(1, Math.min(200, parseInt(whRightCount, 10) || 50));
     const primaryCount = Math.max(1, Math.min(rightCount, parseInt(whPrimaryCount, 10) || 6));
+    const leftMaxPerBin = Math.max(1, Math.min(100, parseInt(whLeftMaxPerBin, 10) || 8));
+    const rightMaxPerBin = Math.max(1, Math.min(100, parseInt(whRightMaxPerBin, 10) || 6));
 
     const payload: Omit<MasterWarehouse, 'id'> = {
       locationGroup: whLocationGroup,
@@ -876,6 +921,9 @@ export const MasterItemModal: React.FC<MasterItemModalProps> = ({
       leftSlotCount: leftCount,
       rightSlotCount: rightCount,
       rightPrimaryCount: primaryCount,
+      leftMaxPalletsPerBin: leftMaxPerBin,
+      rightMaxPalletsPerBin: rightMaxPerBin,
+      binCapacityOverrides: whBinOverrides,
       keterangan: whKeterangan.trim()
     };
 
@@ -2829,6 +2877,120 @@ export const MasterItemModal: React.FC<MasterItemModalProps> = ({
                     />
                   </div>
 
+                  {/* Aturan Kapasitas Isi Pallet per 1 Bin untuk masing-masing Sisi */}
+                  <div className="sm:col-span-2 md:col-span-4 p-3.5 rounded-xl bg-blue-50/70 border border-blue-200 space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <span className="text-xs font-extrabold text-blue-900 uppercase">
+                          Aturan Kapasitas Isi Pallet per 1 Bin (Per Sisi &amp; Per Nomor Bin)
+                        </span>
+                        <p className="text-[11px] text-blue-700 mt-0.5">
+                          Tentukan standar maksimal berapa pallet dalam 1 Bin untuk masing-masing sisi (contoh: sisi {whLeftPrefix || '5A'} = 8 pallet/Bin, sisi {whRightPrefix || '5B'} = 6 pallet/Bin), serta aturan khusus per nomor Bin jika berbeda.
+                        </p>
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <div className="bg-white rounded-xl p-3 border border-blue-200">
+                        <label className="block text-[11px] font-bold text-blue-900 mb-1 uppercase">
+                          Maks Pallet / 1 Bin — Sisi Kiri ({whLeftPrefix || 'Kiri'}) *
+                        </label>
+                        <div className="flex items-center gap-2">
+                          <input
+                            type="number"
+                            min="1"
+                            max="100"
+                            value={whLeftMaxPerBin}
+                            onChange={(e) => setWhLeftMaxPerBin(e.target.value)}
+                            placeholder="8"
+                            className="w-24 bg-slate-50 border border-slate-300 rounded-lg px-3 py-2 text-sm font-mono font-extrabold text-blue-700 focus:outline-none focus:border-blue-500"
+                          />
+                          <span className="text-xs font-semibold text-slate-600">
+                            Slot Pallet per Bin {whLeftPrefix || 'Kiri'}
+                          </span>
+                        </div>
+                      </div>
+
+                      <div className="bg-white rounded-xl p-3 border border-indigo-200">
+                        <label className="block text-[11px] font-bold text-indigo-900 mb-1 uppercase">
+                          Maks Pallet / 1 Bin — Sisi Kanan ({whRightPrefix || 'Kanan'}) *
+                        </label>
+                        <div className="flex items-center gap-2">
+                          <input
+                            type="number"
+                            min="1"
+                            max="100"
+                            value={whRightMaxPerBin}
+                            onChange={(e) => setWhRightMaxPerBin(e.target.value)}
+                            placeholder="6"
+                            className="w-24 bg-slate-50 border border-slate-300 rounded-lg px-3 py-2 text-sm font-mono font-extrabold text-indigo-700 focus:outline-none focus:border-indigo-500"
+                          />
+                          <span className="text-xs font-semibold text-slate-600">
+                            Slot Pallet per Bin {whRightPrefix || 'Kanan'}
+                          </span>
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* Aturan Khusus per Nomor Bin */}
+                    <div className="bg-white rounded-xl p-3 border border-slate-200 space-y-2.5">
+                      <div className="text-[11px] font-bold text-slate-800 uppercase">
+                        Aturan Khusus per Nomor Bin (Opsional)
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <input
+                          type="text"
+                          value={whOverrideBinInput}
+                          onChange={(e) => setWhOverrideBinInput(e.target.value.toUpperCase())}
+                          placeholder={`Contoh: ${whLeftPrefix || '5A'}.1 atau ${whRightPrefix || '5B'}.2`}
+                          className="w-44 bg-slate-50 border border-slate-300 rounded-lg px-3 py-1.5 text-xs font-mono font-bold text-slate-900 focus:outline-none focus:border-blue-500"
+                        />
+                        <input
+                          type="number"
+                          min="1"
+                          max="100"
+                          value={whOverrideCapInput}
+                          onChange={(e) => setWhOverrideCapInput(e.target.value)}
+                          placeholder="Jml Pallet"
+                          className="w-28 bg-slate-50 border border-slate-300 rounded-lg px-3 py-1.5 text-xs font-mono font-bold text-slate-900 focus:outline-none focus:border-blue-500"
+                        />
+                        <button
+                          type="button"
+                          onClick={handleAddBinOverride}
+                          className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold cursor-pointer"
+                        >
+                          <Plus className="w-3.5 h-3.5" />
+                          <span>Set Kapasitas Bin</span>
+                        </button>
+                      </div>
+
+                      {Object.keys(whBinOverrides).length > 0 && (
+                        <div className="flex flex-wrap gap-1.5 pt-1">
+                          {Object.entries(whBinOverrides)
+                            .sort(([a], [b]) => a.localeCompare(b, undefined, { numeric: true }))
+                            .map(([binKey, cap]) => (
+                              <span
+                                key={binKey}
+                                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-indigo-50 text-indigo-800 border border-indigo-200 text-[11px] font-mono font-bold"
+                              >
+                                <span>
+                                  Bin {binKey}: Maks {cap} Pallet
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() => handleRemoveBinOverride(binKey)}
+                                  className="text-indigo-500 hover:text-red-600 cursor-pointer"
+                                  title={`Hapus aturan khusus Bin ${binKey}`}
+                                >
+                                  <X className="w-3.5 h-3.5" />
+                                </button>
+                              </span>
+                            ))}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+
                   <div className="sm:col-span-2">
                     <label className="block text-xs font-bold text-slate-700 mb-1.5 uppercase">
                       Subtitle / Deskripsi Denah
@@ -2921,11 +3083,27 @@ export const MasterItemModal: React.FC<MasterItemModalProps> = ({
                           </td>
                           <td className="py-3 px-4 font-mono text-xs text-slate-700">
                             <div>
-                              Kiri: <span className="font-bold text-blue-700">{wh.rackLeftPrefix || '5A'}.1–{wh.leftSlotCount ?? 50}</span>
+                              Kiri: <span className="font-bold text-blue-700">{wh.rackLeftPrefix || '5A'}.1–{wh.leftSlotCount ?? 50}</span>{' '}
+                              <span className="text-[10px] font-sans font-bold text-blue-800 bg-blue-50 border border-blue-200 px-1.5 py-0.5 rounded">
+                                Maks {wh.leftMaxPalletsPerBin ?? 8} Pallet/Bin
+                              </span>
                             </div>
-                            <div>
-                              Kanan: <span className="font-bold text-indigo-700">{wh.rackRightPrefix || '5B'}.1–{wh.rightSlotCount ?? 50}</span>
+                            <div className="mt-1">
+                              Kanan: <span className="font-bold text-indigo-700">{wh.rackRightPrefix || '5B'}.1–{wh.rightSlotCount ?? 50}</span>{' '}
+                              <span className="text-[10px] font-sans font-bold text-indigo-800 bg-indigo-50 border border-indigo-200 px-1.5 py-0.5 rounded">
+                                Maks {wh.rightMaxPalletsPerBin ?? 6} Pallet/Bin
+                              </span>
                             </div>
+                            {wh.binCapacityOverrides && Object.keys(wh.binCapacityOverrides).length > 0 && (
+                              <div className="mt-1 text-[10px] font-sans font-semibold text-amber-700">
+                                +{Object.keys(wh.binCapacityOverrides).length} aturan khusus Bin (
+                                {Object.entries(wh.binCapacityOverrides)
+                                  .slice(0, 3)
+                                  .map(([k, v]) => `${k}:${v}`)
+                                  .join(', ')}
+                                {Object.keys(wh.binCapacityOverrides).length > 3 ? '…' : ''})
+                              </div>
+                            )}
                           </td>
                           <td className="py-3 px-4 text-center">
                             {wh.status === 'ACTIVE' ? (

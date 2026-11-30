@@ -11,9 +11,10 @@ import {
   DEFAULT_MASTER_WAREHOUSES,
   CANONICAL_WAREHOUSE_LOCATIONS,
   COMMON_UNITS,
-  GUDANG5_QUICK_BINS,
-  GUDANG5_SLOTS_A,
-  GUDANG5_SLOTS_B,
+  getWarehouseRackSlots,
+  getBinMaxCapacity,
+  isPalletPendingBinPlot,
+  mapGroupToCanonicalWarehouse,
   resolveWarehouseForBin,
   resolvePalletWarehouseLocation,
   computePalletStockStatus,
@@ -131,12 +132,49 @@ export const PalletHistoryTable: React.FC<PalletHistoryTableProps> = ({
   const [transferRecord, setTransferRecord] = useState<PalletRecord | null>(null);
   const [transferGudangAsal, setTransferGudangAsal] = useState<string>('SJA 3 (SJA Sukodono)');
   const [transferDari, setTransferDari] = useState<string>('SJA 3 (SJA Sukodono)');
-  const [transferKe, setTransferKe] = useState<string>('Gd 137');
+  const [transferKe, setTransferKe] = useState<string>('Gd Krian');
   const [transferTanggal, setTransferTanggal] = useState<string>('');
   const [transferBinBaru, setTransferBinBaru] = useState<string>('');
   const [transferPetugas, setTransferPetugas] = useState<string>('');
   const [transferCatatan, setTransferCatatan] = useState<string>('');
   const [isSavingTransfer, setIsSavingTransfer] = useState(false);
+
+  // Bulk Oper Gudang Modal state
+  const [isBulkTransferOpen, setIsBulkTransferOpen] = useState(false);
+  const [bulkTransferKe, setBulkTransferKe] = useState<string>('Gd Krian');
+  const [bulkTransferTanggal, setBulkTransferTanggal] = useState<string>('');
+  const [bulkTransferBinBaru, setBulkTransferBinBaru] = useState<string>('');
+  const [bulkTransferPetugas, setBulkTransferPetugas] = useState<string>('');
+  const [bulkTransferCatatan, setBulkTransferCatatan] = useState<string>('');
+  const [isSavingBulkTransfer, setIsSavingBulkTransfer] = useState(false);
+
+  const binUniqueCountMap = useMemo(() => {
+    const sets = new Map<string, Set<string>>();
+    records.forEach((r) => {
+      if (r.status === 'OUT' || isPalletPendingBinPlot(r)) return;
+      const bin = (r.lokasiBin || '').trim().toUpperCase();
+      if (!bin || bin === 'BELUM PLOT') return;
+      if (!sets.has(bin)) sets.set(bin, new Set());
+      sets.get(bin)!.add((r.nomorPallet || '').trim().toUpperCase() || r.id);
+    });
+    const counts = new Map<string, number>();
+    sets.forEach((s, k) => counts.set(k, s.size));
+    return counts;
+  }, [records]);
+
+  const getWarehouseBinGroups = (canonicalWh?: string) => {
+    const targetCanonical = canonicalWh ? mapGroupToCanonicalWarehouse(canonicalWh) : '';
+    const matching = masterWarehouses.filter(
+      (w) =>
+        w.status === 'ACTIVE' &&
+        (!targetCanonical || mapGroupToCanonicalWarehouse(w.locationGroup) === targetCanonical)
+    );
+    const list = matching.length > 0 ? matching : masterWarehouses.filter((w) => w.status === 'ACTIVE');
+    return list.map((wh) => {
+      const cfg = getWarehouseRackSlots(wh);
+      return { wh, cfg };
+    });
+  };
 
   const findLinkedSj = (item: PalletRecord) =>
     suratJalanHistory.find(
@@ -221,26 +259,22 @@ export const PalletHistoryTable: React.FC<PalletHistoryTableProps> = ({
   // Open Quick Oper Gudang Modal
   const handleOpenTransferModal = (record: PalletRecord) => {
     const currentWh = resolvePalletWarehouseLocation(record, masterWarehouses);
-    const existingCount = (record.operHistory || []).length;
     const defaultOrigin =
-      record.gudangAsal || record.operHistory?.[0]?.dariGudang || 'SJA 3 (SJA Sukodono)';
+      record.gudangAsal || record.operHistory?.[0]?.dariGudang || currentWh;
 
     // Smart default destination:
-    // Oper 1: SJA 3 -> Gd 137 (or Gd Krian)
-    // Oper 2: Gd 137 / Gd Krian -> SJA 3 (SJA Sukodono)
-    let defaultDest = 'SJA 3 (SJA Sukodono)';
-    if (currentWh === 'SJA 3 (SJA Sukodono)') {
-      defaultDest = 'Gd 137';
-    } else if (existingCount >= 1) {
-      defaultDest = 'SJA 3 (SJA Sukodono)';
-    }
+    // Dari SJA 3 -> default ke Gd Krian
+    // Dari Gd Krian / Gd 137 -> default kembali ke SJA 3 (SJA Sukodono)
+    const defaultDest =
+      currentWh === 'SJA 3 (SJA Sukodono)' ? 'Gd Krian' : 'SJA 3 (SJA Sukodono)';
 
     setTransferRecord(record);
     setTransferGudangAsal(defaultOrigin);
     setTransferDari(currentWh);
     setTransferKe(defaultDest);
     setTransferTanggal(toDatetimeLocalValue());
-    setTransferBinBaru(record.lokasiBin || '');
+    // Kosongkan Bin tujuan secara default saat oper antar gudang agar otomatis masuk antrean plot tim gudang tujuan
+    setTransferBinBaru(defaultDest === currentWh ? record.lokasiBin || '' : '');
     setTransferPetugas('');
     setTransferCatatan('');
   };
@@ -251,7 +285,9 @@ export const PalletHistoryTable: React.FC<PalletHistoryTableProps> = ({
     const isoDate = transferTanggal
       ? new Date(transferTanggal).toISOString()
       : new Date().toISOString();
-    const binClean = (transferBinBaru || transferRecord.lokasiBin || '').trim().toUpperCase();
+    const rawBin = transferBinBaru.trim().toUpperCase();
+    const binClean = rawBin && rawBin !== 'BELUM PLOT' ? rawBin : '';
+    const isMovingWarehouse = transferKe !== transferDari;
     const existingHistory = transferRecord.operHistory || [];
     const newEntry: WarehouseTransferEntry = {
       dariGudang: transferDari,
@@ -263,17 +299,23 @@ export const PalletHistoryTable: React.FC<PalletHistoryTableProps> = ({
     };
     const nextHistory = [...existingHistory, newEntry];
     const operStepNum = nextHistory.length;
-    const binChanged = binClean !== (transferRecord.lokasiBin || '').toUpperCase();
+
+    const nextBin = binClean || (isMovingWarehouse ? 'BELUM PLOT' : transferRecord.lokasiBin);
+    const nextPendingPlot = !binClean && isMovingWarehouse;
+    const binChanged = nextBin !== (transferRecord.lokasiBin || '').toUpperCase();
 
     const updated: PalletRecord = {
       ...transferRecord,
       lokasiGudang: transferKe,
       gudangAsal: transferGudangAsal || transferRecord.gudangAsal || transferDari,
-      lokasiBin: binClean || transferRecord.lokasiBin,
+      lokasiBin: nextBin,
+      pendingBinPlot: nextPendingPlot,
       operHistory: nextHistory,
       ...(binChanged ? { binOrder: undefined } : {}),
       updatedAt: new Date().toISOString(),
-      lastUpdateAction: `Oper Gudang ke-${operStepNum}: ${transferDari} → ${transferKe}`
+      lastUpdateAction: `Oper Gudang ke-${operStepNum}: ${transferDari} → ${transferKe}${
+        nextPendingPlot ? ' (Siap Plot Bin)' : ` (Bin ${nextBin})`
+      }`
     };
 
     try {
@@ -281,13 +323,85 @@ export const PalletHistoryTable: React.FC<PalletHistoryTableProps> = ({
       await onUpdateRecord(updated);
       setTransferRecord(null);
       setEditSuccessMsg(
-        `Oper Gudang ke-${operStepNum} untuk Pallet ${updated.nomorPallet} (${transferDari} → ${transferKe}) berhasil dicatat!`
+        nextPendingPlot
+          ? `Pallet ${updated.nomorPallet} otomatis pindah ke ${transferKe} & menunggu tim gudang mengeplot nomor Bin!`
+          : `Oper Gudang ke-${operStepNum} untuk Pallet ${updated.nomorPallet} (${transferDari} → ${transferKe} · Bin ${nextBin}) berhasil dicatat!`
       );
-      setTimeout(() => setEditSuccessMsg(null), 4500);
+      setTimeout(() => setEditSuccessMsg(null), 5000);
     } catch (err) {
       console.error('Gagal menyimpan oper gudang:', err);
     } finally {
       setIsSavingTransfer(false);
+    }
+  };
+
+  const handleOpenBulkTransfer = () => {
+    const selectedList = records.filter((r) => selectedIds.has(r.id));
+    if (selectedList.length === 0) return;
+    const firstWh = resolvePalletWarehouseLocation(selectedList[0], masterWarehouses);
+    setBulkTransferKe(firstWh === 'SJA 3 (SJA Sukodono)' ? 'Gd Krian' : 'SJA 3 (SJA Sukodono)');
+    setBulkTransferTanggal(toDatetimeLocalValue());
+    setBulkTransferBinBaru('');
+    setBulkTransferPetugas('');
+    setBulkTransferCatatan('');
+    setIsBulkTransferOpen(true);
+  };
+
+  const handleConfirmBulkTransfer = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!onUpdateRecord) return;
+    const selectedList = records.filter((r) => selectedIds.has(r.id));
+    if (selectedList.length === 0) return;
+
+    const isoDate = bulkTransferTanggal
+      ? new Date(bulkTransferTanggal).toISOString()
+      : new Date().toISOString();
+    const rawBin = bulkTransferBinBaru.trim().toUpperCase();
+    const binClean = rawBin && rawBin !== 'BELUM PLOT' ? rawBin : '';
+
+    try {
+      setIsSavingBulkTransfer(true);
+      for (const rec of selectedList) {
+        const currentWh = resolvePalletWarehouseLocation(rec, masterWarehouses);
+        const isMovingWarehouse = bulkTransferKe !== currentWh;
+        const nextHistory = [
+          ...(rec.operHistory || []),
+          {
+            dariGudang: currentWh,
+            keGudang: bulkTransferKe,
+            tanggalOper: isoDate,
+            ...(binClean ? { binBaru: binClean } : {}),
+            ...(bulkTransferPetugas.trim() ? { petugas: bulkTransferPetugas.trim() } : {}),
+            ...(bulkTransferCatatan.trim() ? { catatan: bulkTransferCatatan.trim() } : {})
+          }
+        ];
+        const nextBin = binClean || (isMovingWarehouse ? 'BELUM PLOT' : rec.lokasiBin);
+        const nextPendingPlot = !binClean && isMovingWarehouse;
+        const binChanged = nextBin !== (rec.lokasiBin || '').toUpperCase();
+        await onUpdateRecord({
+          ...rec,
+          lokasiGudang: bulkTransferKe,
+          gudangAsal: rec.gudangAsal || rec.operHistory?.[0]?.dariGudang || currentWh,
+          lokasiBin: nextBin,
+          pendingBinPlot: nextPendingPlot,
+          operHistory: nextHistory,
+          ...(binChanged ? { binOrder: undefined } : {}),
+          updatedAt: new Date().toISOString(),
+          lastUpdateAction: `Oper Massal ke-${nextHistory.length}: ${currentWh} → ${bulkTransferKe}`
+        });
+      }
+      setIsBulkTransferOpen(false);
+      setSelectedIds(new Set());
+      setEditSuccessMsg(
+        `${selectedList.length} Pallet berhasil dioper ke ${bulkTransferKe}${
+          binClean ? ` (Bin ${binClean})` : ' & siap diplot oleh tim gudang tujuan'
+        }!`
+      );
+      setTimeout(() => setEditSuccessMsg(null), 5000);
+    } catch (err) {
+      console.error('Gagal menyimpan oper gudang massal:', err);
+    } finally {
+      setIsSavingBulkTransfer(false);
     }
   };
 
@@ -398,6 +512,7 @@ export const PalletHistoryTable: React.FC<PalletHistoryTableProps> = ({
       nomorPallet: noPalletClean,
       statusQc: resolvePalletQcStatus(editingRecord),
       lokasiBin: binClean,
+      pendingBinPlot: binClean === 'BELUM PLOT',
       lokasiGudang: resolvedGudang,
       ...(editingRecord.gudangAsal?.trim()
         ? { gudangAsal: editingRecord.gudangAsal.trim() }
@@ -538,12 +653,13 @@ export const PalletHistoryTable: React.FC<PalletHistoryTableProps> = ({
       });
   }, [filteredRecords]);
 
-  // Dynamic available bins in dropdown
+  // Dynamic available bins in dropdown across all active warehouses
   const allAvailableBins = useMemo(() => {
-    const activeBins = Array.from(new Set(records.map((r) => r.lokasiBin.toUpperCase())));
-    const set = new Set([...GUDANG5_QUICK_BINS, ...activeBins]);
+    const activeBins = Array.from(new Set(records.map((r) => (r.lokasiBin || '').toUpperCase()).filter(Boolean)));
+    const configuredSlots = masterWarehouses.flatMap((w) => getWarehouseRackSlots(w).allSlots);
+    const set = new Set([...configuredSlots, ...activeBins]);
     return Array.from(set).sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
-  }, [records]);
+  }, [records, masterWarehouses]);
 
   // Statistics
   const totalQty = useMemo(() => {
@@ -880,6 +996,18 @@ export const PalletHistoryTable: React.FC<PalletHistoryTableProps> = ({
           <div className="flex flex-wrap items-center gap-2">
             {selectedIds.size > 0 ? (
               <>
+                {onUpdateRecord && (
+                  <button
+                    type="button"
+                    onClick={handleOpenBulkTransfer}
+                    className="flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-white bg-indigo-600 hover:bg-indigo-700 rounded-lg shadow-xs transition-colors cursor-pointer"
+                    title="Oper beberapa pallet sekaligus ke gudang lain"
+                  >
+                    <ArrowRightLeft className="w-3.5 h-3.5" />
+                    <span>Oper Gudang ({selectedIds.size})</span>
+                  </button>
+                )}
+
                 <button
                   type="button"
                   onClick={handlePrintSelected}
@@ -1353,6 +1481,11 @@ export const PalletHistoryTable: React.FC<PalletHistoryTableProps> = ({
                                             OUT: {item.tujuanPengambilan || 'Diambil'}
                                           </span>
                                         )}
+                                        {isPalletPendingBinPlot(item) && (
+                                          <span className="text-[10px] font-sans font-bold px-1.5 py-0.5 rounded bg-indigo-100 dark:bg-indigo-950 text-indigo-700 dark:text-indigo-300 border border-indigo-300 dark:border-indigo-800">
+                                            Menunggu Plot Bin
+                                          </span>
+                                        )}
                                       </div>
                                     );
                                   })()}
@@ -1621,12 +1754,23 @@ export const PalletHistoryTable: React.FC<PalletHistoryTableProps> = ({
                                   OUT: {item.tujuanPengambilan || 'Diambil'}
                                 </span>
                               )}
+                              {isPalletPendingBinPlot(item) && (
+                                <span className="text-[10px] font-sans font-bold px-1.5 py-0.5 rounded bg-indigo-100 dark:bg-indigo-950 text-indigo-700 dark:text-indigo-300 border border-indigo-300 dark:border-indigo-800">
+                                  Menunggu Plot Bin
+                                </span>
+                              )}
                             </div>
                           );
                         })()}
                       </td>
                       <td className="py-3 px-3">
-                        <span className="text-xs font-bold text-blue-700 dark:text-blue-400 bg-blue-50 dark:bg-blue-950/60 px-2 py-0.5 rounded border border-blue-200 dark:border-blue-900">
+                        <span
+                          className={`text-xs font-bold px-2 py-0.5 rounded border ${
+                            isPalletPendingBinPlot(item)
+                              ? 'text-indigo-700 dark:text-indigo-300 bg-indigo-50 dark:bg-indigo-950/60 border-indigo-200 dark:border-indigo-900'
+                              : 'text-blue-700 dark:text-blue-400 bg-blue-50 dark:bg-blue-950/60 border-blue-200 dark:border-blue-900'
+                          }`}
+                        >
                           {item.lokasiBin}
                         </span>
                       </td>
@@ -1885,37 +2029,45 @@ export const PalletHistoryTable: React.FC<PalletHistoryTableProps> = ({
                     Pilih Cepat Lokasi Bin
                   </label>
                   <select
-                    value={
-                      GUDANG5_SLOTS_A.includes(editingRecord.lokasiBin) ||
-                      GUDANG5_SLOTS_B.includes(editingRecord.lokasiBin)
-                        ? editingRecord.lokasiBin
-                        : ''
-                    }
+                    value={editingRecord.lokasiBin || ''}
                     onChange={(e) => {
                       if (e.target.value) {
                         setEditingRecord({
                           ...editingRecord,
-                          lokasiBin: e.target.value
+                          lokasiBin: e.target.value,
+                          pendingBinPlot: e.target.value === 'BELUM PLOT'
                         });
                       }
                     }}
                     className="w-full font-mono bg-slate-50 dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-lg px-2.5 py-2 text-slate-800 dark:text-slate-200"
                   >
-                    <option value="">-- Pilih Bin Gudang 5 --</option>
-                    <optgroup label="Sisi Kiri (5A.1 - 5A.50)">
-                      {GUDANG5_SLOTS_A.map((b) => (
-                        <option key={b} value={b}>
-                          Bin {b}
-                        </option>
-                      ))}
-                    </optgroup>
-                    <optgroup label="Sisi Kanan (5B.1 - 5B.50)">
-                      {GUDANG5_SLOTS_B.map((b) => (
-                        <option key={b} value={b}>
-                          Bin {b}
-                        </option>
-                      ))}
-                    </optgroup>
+                    <option value="">-- Pilih Bin --</option>
+                    {getWarehouseBinGroups(editingRecord.lokasiGudang).map(({ wh, cfg }) => (
+                      <React.Fragment key={wh.id}>
+                        <optgroup label={`${wh.namaGudang} Kiri (${cfg.leftPrefix}) · Maks ${cfg.leftMaxPalletsPerBin}`}>
+                          {cfg.slotsA.map((b) => {
+                            const used = binUniqueCountMap.get(b) || 0;
+                            const cap = getBinMaxCapacity(b, wh);
+                            return (
+                              <option key={b} value={b}>
+                                Bin {b} ({used}/{cap})
+                              </option>
+                            );
+                          })}
+                        </optgroup>
+                        <optgroup label={`${wh.namaGudang} Kanan (${cfg.rightPrefix}) · Maks ${cfg.rightMaxPalletsPerBin}`}>
+                          {cfg.slotsB.map((b) => {
+                            const used = binUniqueCountMap.get(b) || 0;
+                            const cap = getBinMaxCapacity(b, wh);
+                            return (
+                              <option key={b} value={b}>
+                                Bin {b} ({used}/{cap})
+                              </option>
+                            );
+                          })}
+                        </optgroup>
+                      </React.Fragment>
+                    ))}
                   </select>
                 </div>
 
@@ -2545,17 +2697,59 @@ export const PalletHistoryTable: React.FC<PalletHistoryTableProps> = ({
                 </div>
                 <div>
                   <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                    Lokasi Bin Baru (Opsional)
+                    Lokasi Bin Tujuan (Opsional)
                   </label>
-                  <input
-                    type="text"
-                    value={transferBinBaru}
-                    onChange={(e) => setTransferBinBaru(e.target.value.toUpperCase())}
-                    placeholder="Contoh: 5A.1"
-                    className="w-full font-mono font-bold bg-slate-50 dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-lg px-3 py-2 text-slate-900 dark:text-slate-100"
-                  />
+                  <div className="space-y-1.5">
+                    <select
+                      value={transferBinBaru}
+                      onChange={(e) => setTransferBinBaru(e.target.value)}
+                      className="w-full font-mono font-bold bg-slate-50 dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-lg px-2.5 py-2 text-slate-900 dark:text-slate-100"
+                    >
+                      <option value="">-- Kosongkan (Tim {transferKe} yang plot Bin) --</option>
+                      {getWarehouseBinGroups(transferKe).map(({ wh, cfg }) => (
+                        <React.Fragment key={wh.id}>
+                          <optgroup label={`${wh.namaGudang} Kiri (${cfg.leftPrefix}) · Maks ${cfg.leftMaxPalletsPerBin}`}>
+                            {cfg.slotsA.map((b) => {
+                              const used = binUniqueCountMap.get(b) || 0;
+                              const cap = getBinMaxCapacity(b, wh);
+                              return (
+                                <option key={b} value={b}>
+                                  Bin {b} ({used}/{cap}{used >= cap ? ' PENUH' : ''})
+                                </option>
+                              );
+                            })}
+                          </optgroup>
+                          <optgroup label={`${wh.namaGudang} Kanan (${cfg.rightPrefix}) · Maks ${cfg.rightMaxPalletsPerBin}`}>
+                            {cfg.slotsB.map((b) => {
+                              const used = binUniqueCountMap.get(b) || 0;
+                              const cap = getBinMaxCapacity(b, wh);
+                              return (
+                                <option key={b} value={b}>
+                                  Bin {b} ({used}/{cap}{used >= cap ? ' PENUH' : ''})
+                                </option>
+                              );
+                            })}
+                          </optgroup>
+                        </React.Fragment>
+                      ))}
+                    </select>
+                    <input
+                      type="text"
+                      value={transferBinBaru}
+                      onChange={(e) => setTransferBinBaru(e.target.value.toUpperCase())}
+                      placeholder="Atau ketik manual (kosongkan = tunggu plot)"
+                      className="w-full font-mono text-[11px] bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg px-2.5 py-1.5 text-slate-800 dark:text-slate-200"
+                    />
+                  </div>
                 </div>
               </div>
+
+              {!transferBinBaru.trim() && transferKe !== transferDari && (
+                <div className="p-2.5 rounded-xl bg-indigo-50 dark:bg-indigo-950/40 border border-indigo-200 dark:border-indigo-800 text-[11px] text-indigo-800 dark:text-indigo-200">
+                  Data pallet akan otomatis berpindah ke <strong>{transferKe}</strong> dan muncul di antrean{' '}
+                  <strong>Siap Plot ke Bin</strong> agar tim gudang {transferKe} tinggal memilih nomor Bin tujuan.
+                </div>
+              )}
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
@@ -2600,6 +2794,152 @@ export const PalletHistoryTable: React.FC<PalletHistoryTableProps> = ({
                 >
                   <ArrowRightLeft className="w-4 h-4" />
                   <span>{isSavingTransfer ? 'Menyimpan...' : 'Simpan Oper Gudang'}</span>
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Bulk Oper Gudang Modal */}
+      {isBulkTransferOpen && (
+        <div className="no-print fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-xs p-3 sm:p-5 overflow-y-auto">
+          <div className="bg-white dark:bg-slate-900 rounded-2xl max-w-lg w-full border border-slate-200 dark:border-slate-800 shadow-2xl p-5 sm:p-6 my-auto space-y-4">
+            <div className="flex items-center justify-between pb-3 border-b border-slate-200 dark:border-slate-800">
+              <div className="flex items-center gap-2.5">
+                <div className="p-2 bg-indigo-100 dark:bg-indigo-950 text-indigo-700 dark:text-indigo-300 rounded-xl">
+                  <ArrowRightLeft className="w-5 h-5" />
+                </div>
+                <div>
+                  <h3 className="text-base font-bold text-slate-900 dark:text-white">
+                    Oper Gudang Massal ({selectedIds.size} Pallet Terpilih)
+                  </h3>
+                  <p className="text-xs text-slate-500">
+                    Pindahkan semua pallet terpilih ke gudang tujuan sekaligus
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setIsBulkTransferOpen(false)}
+                className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <form onSubmit={handleConfirmBulkTransfer} className="space-y-3 text-xs">
+              <div>
+                <label className="block font-bold text-indigo-700 dark:text-indigo-300 mb-1">
+                  Oper Ke Gudang Tujuan *
+                </label>
+                <select
+                  value={bulkTransferKe}
+                  onChange={(e) => setBulkTransferKe(e.target.value)}
+                  className="w-full bg-indigo-50/70 dark:bg-indigo-950/30 border border-indigo-300 dark:border-indigo-800 rounded-lg px-3 py-2 text-slate-900 dark:text-slate-100 font-bold"
+                >
+                  {CANONICAL_WAREHOUSE_LOCATIONS.map((wh) => (
+                    <option key={wh} value={wh}>
+                      {wh}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                    Tanggal &amp; Jam Oper
+                  </label>
+                  <input
+                    type="datetime-local"
+                    value={bulkTransferTanggal}
+                    onChange={(e) => setBulkTransferTanggal(e.target.value)}
+                    className="w-full bg-slate-50 dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-lg px-3 py-2 text-slate-900 dark:text-slate-100"
+                  />
+                </div>
+                <div>
+                  <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                    Lokasi Bin Tujuan (Opsional)
+                  </label>
+                  <select
+                    value={bulkTransferBinBaru}
+                    onChange={(e) => setBulkTransferBinBaru(e.target.value)}
+                    className="w-full font-mono font-bold bg-slate-50 dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-lg px-2.5 py-2 text-slate-900 dark:text-slate-100"
+                  >
+                    <option value="">-- Kosongkan (Tim {bulkTransferKe} plot per pallet) --</option>
+                    {getWarehouseBinGroups(bulkTransferKe).map(({ wh, cfg }) => (
+                      <React.Fragment key={wh.id}>
+                        <optgroup label={`${wh.namaGudang} (${cfg.leftPrefix})`}>
+                          {cfg.slotsA.map((b) => (
+                            <option key={b} value={b}>
+                              Bin {b} ({binUniqueCountMap.get(b) || 0}/{getBinMaxCapacity(b, wh)})
+                            </option>
+                          ))}
+                        </optgroup>
+                        <optgroup label={`${wh.namaGudang} (${cfg.rightPrefix})`}>
+                          {cfg.slotsB.map((b) => (
+                            <option key={b} value={b}>
+                              Bin {b} ({binUniqueCountMap.get(b) || 0}/{getBinMaxCapacity(b, wh)})
+                            </option>
+                          ))}
+                        </optgroup>
+                      </React.Fragment>
+                    ))}
+                  </select>
+                </div>
+              </div>
+
+              {!bulkTransferBinBaru.trim() && (
+                <div className="p-2.5 rounded-xl bg-indigo-50 dark:bg-indigo-950/40 border border-indigo-200 dark:border-indigo-800 text-[11px] text-indigo-800 dark:text-indigo-200">
+                  Semua pallet terpilih akan otomatis pindah ke <strong>{bulkTransferKe}</strong> dan masuk ke antrean{' '}
+                  <strong>Siap Plot ke Bin</strong> di gudang tujuan.
+                </div>
+              )}
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                    Petugas (Opsional)
+                  </label>
+                  <input
+                    type="text"
+                    value={bulkTransferPetugas}
+                    onChange={(e) => setBulkTransferPetugas(e.target.value)}
+                    placeholder="Nama petugas"
+                    className="w-full bg-slate-50 dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-lg px-3 py-2 text-slate-900 dark:text-slate-100"
+                  />
+                </div>
+                <div>
+                  <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                    Catatan (Opsional)
+                  </label>
+                  <input
+                    type="text"
+                    value={bulkTransferCatatan}
+                    onChange={(e) => setBulkTransferCatatan(e.target.value)}
+                    placeholder="Catatan oper massal"
+                    className="w-full bg-slate-50 dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-lg px-3 py-2 text-slate-900 dark:text-slate-100"
+                  />
+                </div>
+              </div>
+
+              <div className="pt-3 border-t border-slate-200 dark:border-slate-800 flex items-center justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setIsBulkTransferOpen(false)}
+                  disabled={isSavingBulkTransfer}
+                  className="px-4 py-2 rounded-lg text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 font-semibold cursor-pointer"
+                >
+                  Batal
+                </button>
+                <button
+                  type="submit"
+                  disabled={isSavingBulkTransfer}
+                  className="flex items-center gap-1.5 px-5 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-bold shadow-sm transition-colors disabled:opacity-50 cursor-pointer"
+                >
+                  <ArrowRightLeft className="w-4 h-4" />
+                  <span>{isSavingBulkTransfer ? 'Memproses...' : `Oper ${selectedIds.size} Pallet`}</span>
                 </button>
               </div>
             </form>

@@ -2,44 +2,113 @@ import React, { useState, useMemo, useEffect } from 'react';
 import {
   PalletRecord,
   MasterWarehouse,
-  getWarehouseRackSlots
+  DEFAULT_MASTER_WAREHOUSES,
+  getWarehouseRackSlots,
+  getBinMaxCapacity,
+  isPalletPendingBinPlot,
+  resolvePalletWarehouseLocation,
+  mapGroupToCanonicalWarehouse
 } from '../types/warehouse';
 import { sortBinRecordsByLoadingOrder } from '../utils/binSorting';
-import { MapPin, Box, ArrowDown } from 'lucide-react';
+import { MapPin, Box, ArrowDown, ArrowRightLeft, CheckCircle2, AlertTriangle } from 'lucide-react';
 
 interface WarehouseBinViewerProps {
   records: PalletRecord[];
   activeWarehouse?: MasterWarehouse | null;
+  masterWarehouses?: MasterWarehouse[];
   onSelectBin?: (binCode: string) => void;
+  onPlotPendingPallet?: (record: PalletRecord, targetBin: string) => Promise<void> | void;
 }
 
 export const WarehouseBinViewer: React.FC<WarehouseBinViewerProps> = ({
   records,
   activeWarehouse,
-  onSelectBin
+  masterWarehouses = DEFAULT_MASTER_WAREHOUSES,
+  onSelectBin,
+  onPlotPendingPallet
 }) => {
   const [selectedBin, setSelectedBin] = useState<string | null>(null);
+  const [pendingPlotBins, setPendingPlotBins] = useState<Record<string, string>>({});
+  const [plottingId, setPlottingId] = useState<string | null>(null);
+  const [plotFeedback, setPlotFeedback] = useState<string | null>(null);
+
   const rackConfig = useMemo(() => getWarehouseRackSlots(activeWarehouse), [activeWarehouse]);
   const warehouseName = activeWarehouse?.namaGudang || 'Gudang 05';
   const isGudang6 =
     warehouseName.toLowerCase().includes('6') || rackConfig.leftPrefix.startsWith('6');
+  const activeCanonicalWh = mapGroupToCanonicalWarehouse(activeWarehouse?.locationGroup);
 
   useEffect(() => {
     setSelectedBin(null);
     setRangeFilter('all');
   }, [activeWarehouse?.id]);
 
-  // Group records by bin location (e.g., "5A.1", "6A.1")
+  // Group records by bin location (exclude pendingBinPlot so empty bin counts stay clean)
   const binMap = useMemo(() => {
     const map = new Map<string, PalletRecord[]>();
     records.forEach((record) => {
+      if (isPalletPendingBinPlot(record)) return;
       const code = (record.lokasiBin || '').toUpperCase();
+      if (!code || code === 'BELUM PLOT') return;
       const existing = map.get(code) || [];
       existing.push(record);
       map.set(code, existing);
     });
     return map;
   }, [records]);
+
+  const binUniqueCountMap = useMemo(() => {
+    const counts = new Map<string, number>();
+    binMap.forEach((list, binCode) => {
+      const unique = new Set<string>();
+      list.forEach((r) => {
+        if (r.status === 'OUT') return;
+        unique.add((r.nomorPallet || '').trim().toUpperCase() || r.id);
+      });
+      counts.set(binCode, unique.size);
+    });
+    return counts;
+  }, [binMap]);
+
+  // Operan masuk yang ditujukan ke gudang ini dan belum diplot ke nomor Bin
+  const pendingIncomingPallets = useMemo(() => {
+    return records.filter((r) => {
+      if (r.status === 'OUT') return false;
+      if (!isPalletPendingBinPlot(r)) return false;
+      return resolvePalletWarehouseLocation(r, masterWarehouses) === activeCanonicalWh;
+    });
+  }, [records, masterWarehouses, activeCanonicalWh]);
+
+  const handleConfirmPlotBin = async (pallet: PalletRecord) => {
+    if (!onPlotPendingPallet) return;
+    const chosenBin = (pendingPlotBins[pallet.id] || rackConfig.slotsA[0] || '').trim().toUpperCase();
+    if (!chosenBin || chosenBin === 'BELUM PLOT') return;
+    const currentCount = binUniqueCountMap.get(chosenBin) || 0;
+    const maxCap = getBinMaxCapacity(chosenBin, activeWarehouse);
+    const samePalletAlreadyInBin = (binMap.get(chosenBin) || []).some(
+      (r) =>
+        r.status !== 'OUT' &&
+        (r.nomorPallet || '').trim().toUpperCase() === (pallet.nomorPallet || '').trim().toUpperCase()
+    );
+    if (!samePalletAlreadyInBin && currentCount >= maxCap) {
+      setPlotFeedback(
+        `Bin ${chosenBin} sudah penuh (${currentCount}/${maxCap} Pallet). Pilih Bin lain atau ubah aturan kapasitas Bin.`
+      );
+      return;
+    }
+
+    try {
+      setPlottingId(pallet.id);
+      setPlotFeedback(null);
+      await onPlotPendingPallet(pallet, chosenBin);
+      setPlotFeedback(`Pallet ${pallet.nomorPallet} berhasil diplot ke Bin ${chosenBin}!`);
+      setTimeout(() => setPlotFeedback(null), 3500);
+    } catch (err) {
+      console.error('Gagal plot pallet ke bin:', err);
+    } finally {
+      setPlottingId(null);
+    }
+  };
 
   // Count occupied slots with active (unpicked) pallets
   const occupiedA = rackConfig.slotsA.filter(
@@ -87,7 +156,7 @@ export const WarehouseBinViewer: React.FC<WarehouseBinViewerProps> = ({
                   : `Denah Tata Letak Bin ${warehouseName} (${rowTotal} Slot)`}
               </h3>
               <p className="text-xs text-slate-500 mt-0.5">
-                Sisi Kiri: {rackConfig.leftCount} Slot ({rackConfig.leftPrefix}.1–{rackConfig.leftPrefix}.{rackConfig.leftCount}) &middot; Tengah: Lorong Forklift &middot; Sisi Kanan: {rackConfig.primaryCount} Slot Utama ({rackConfig.rightPrefix}.1–{rackConfig.rightPrefix}.{rackConfig.primaryCount}) &amp; s/d {rackConfig.rightCount}
+                Sisi Kiri {rackConfig.leftPrefix} (Maks {rackConfig.leftMaxPalletsPerBin} Pallet/Bin) &middot; Lorong Forklift &middot; Sisi Kanan {rackConfig.rightPrefix} (Maks {rackConfig.rightMaxPalletsPerBin} Pallet/Bin, {rackConfig.primaryCount} Utama)
               </p>
             </div>
           </div>
@@ -106,6 +175,128 @@ export const WarehouseBinViewer: React.FC<WarehouseBinViewerProps> = ({
           </span>
         </div>
       </div>
+
+      {/* Feedback Banner */}
+      {plotFeedback && (
+        <div className="p-3 rounded-xl bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-300 dark:border-emerald-800 text-emerald-800 dark:text-emerald-200 text-xs font-semibold flex items-center gap-2">
+          <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+          <span>{plotFeedback}</span>
+        </div>
+      )}
+
+      {/* Queue: Operan Masuk — Siap Plot ke Bin */}
+      {pendingIncomingPallets.length > 0 && (
+        <div className="rounded-2xl border-2 border-indigo-300 dark:border-indigo-800 bg-indigo-50/70 dark:bg-indigo-950/30 p-4 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2.5">
+              <div className="p-2 rounded-xl bg-indigo-600 text-white shadow-xs">
+                <ArrowRightLeft className="w-4 h-4" />
+              </div>
+              <div>
+                <h4 className="text-sm font-extrabold text-indigo-950 dark:text-indigo-200">
+                  Operan Masuk ke {activeCanonicalWh} — Siap Plot ke Bin ({pendingIncomingPallets.length} Pallet)
+                </h4>
+                <p className="text-[11px] text-indigo-700 dark:text-indigo-300">
+                  Pallet di bawah otomatis berpindah dari gudang asal. Pilih nomor Bin tujuan lalu klik <strong>Plot ke Bin</strong>.
+                </p>
+              </div>
+            </div>
+          </div>
+
+          <div className="space-y-2 max-h-64 overflow-y-auto pr-1">
+            {pendingIncomingPallets.map((pallet) => {
+              const lastOper =
+                pallet.operHistory && pallet.operHistory.length > 0
+                  ? pallet.operHistory[pallet.operHistory.length - 1]
+                  : null;
+              const selectedTarget =
+                pendingPlotBins[pallet.id] || rackConfig.slotsA[0] || '';
+              return (
+                <div
+                  key={pallet.id}
+                  className="bg-white dark:bg-slate-900 rounded-xl border border-indigo-200 dark:border-indigo-800 p-3 flex flex-col lg:flex-row lg:items-center justify-between gap-3 text-xs"
+                >
+                  <div className="space-y-1">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="font-mono font-extrabold px-2 py-0.5 rounded bg-amber-100 dark:bg-amber-950 text-amber-900 dark:text-amber-200 border border-amber-300 dark:border-amber-800">
+                        {pallet.nomorPallet}
+                      </span>
+                      <span className="font-bold text-slate-900 dark:text-white">
+                        {pallet.namaBarang}
+                      </span>
+                      <span className="font-mono font-bold text-blue-600 dark:text-blue-400">
+                        ({pallet.qtyPallet} {pallet.unit})
+                      </span>
+                    </div>
+                    <div className="text-[11px] text-slate-500 flex flex-wrap items-center gap-2">
+                      <span>Batch: <strong>{pallet.noBatch || '-'}</strong></span>
+                      <span>&bull;</span>
+                      <span>
+                        Oper dari: <strong>{lastOper?.dariGudang || pallet.gudangAsal || '-'}</strong>
+                      </span>
+                      {lastOper?.tanggalOper && (
+                        <>
+                          <span>&bull;</span>
+                          <span>{new Date(lastOper.tanggalOper).toLocaleString('id-ID')}</span>
+                        </>
+                      )}
+                    </div>
+                  </div>
+
+                  {onPlotPendingPallet && (
+                    <div className="flex items-center gap-2 shrink-0">
+                      <select
+                        value={selectedTarget}
+                        onChange={(e) =>
+                          setPendingPlotBins((prev) => ({
+                            ...prev,
+                            [pallet.id]: e.target.value
+                          }))
+                        }
+                        className="font-mono text-xs font-bold bg-slate-50 dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-lg px-2.5 py-2 text-slate-900 dark:text-slate-100"
+                      >
+                        <optgroup label={`Sisi Kiri (${rackConfig.leftPrefix}) · Maks ${rackConfig.leftMaxPalletsPerBin} Pallet`}>
+                          {rackConfig.slotsA.map((slot) => {
+                            const used = binUniqueCountMap.get(slot) || 0;
+                            const cap = getBinMaxCapacity(slot, activeWarehouse);
+                            const full = used >= cap;
+                            return (
+                              <option key={slot} value={slot}>
+                                Bin {slot} ({used}/{cap} Pallet){full ? ' [PENUH]' : ''}
+                              </option>
+                            );
+                          })}
+                        </optgroup>
+                        <optgroup label={`Sisi Kanan (${rackConfig.rightPrefix}) · Maks ${rackConfig.rightMaxPalletsPerBin} Pallet`}>
+                          {rackConfig.slotsB.map((slot) => {
+                            const used = binUniqueCountMap.get(slot) || 0;
+                            const cap = getBinMaxCapacity(slot, activeWarehouse);
+                            const full = used >= cap;
+                            return (
+                              <option key={slot} value={slot}>
+                                Bin {slot} ({used}/{cap} Pallet){full ? ' [PENUH]' : ''}
+                              </option>
+                            );
+                          })}
+                        </optgroup>
+                      </select>
+
+                      <button
+                        type="button"
+                        disabled={plottingId === pallet.id}
+                        onClick={() => handleConfirmPlotBin(pallet)}
+                        className="px-3.5 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs shadow-xs transition-colors disabled:opacity-50 cursor-pointer whitespace-nowrap"
+                      >
+                        {plottingId === pallet.id ? 'Menyimpan...' : 'Plot ke Bin'}
+                      </button>
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
 
       {/* Range Quick Filters Toolbar */}
       <div className="flex flex-wrap items-center justify-between gap-2 bg-slate-100/70 dark:bg-slate-800/40 p-2.5 rounded-xl border border-slate-200 dark:border-slate-700 text-xs">
@@ -156,7 +347,9 @@ export const WarehouseBinViewer: React.FC<WarehouseBinViewerProps> = ({
         {/* Layout Column Headers */}
         <div className="grid grid-cols-12 gap-3 mb-3 text-center text-xs font-bold uppercase tracking-wider">
           <div className="col-span-5 sm:col-span-5 bg-blue-600 text-white py-2 px-3 rounded-lg shadow-xs flex items-center justify-center gap-1.5">
-            <span>SISI KIRI ({rackConfig.leftPrefix}) - {rackConfig.leftCount} SLOT</span>
+            <span>
+              SISI KIRI ({rackConfig.leftPrefix}) &middot; MAKS {rackConfig.leftMaxPalletsPerBin} PALLET/BIN
+            </span>
             <ArrowDown className="w-3.5 h-3.5 opacity-80" />
           </div>
 
@@ -167,8 +360,8 @@ export const WarehouseBinViewer: React.FC<WarehouseBinViewerProps> = ({
           <div className="col-span-5 sm:col-span-5 bg-slate-800 text-white py-2 px-3 rounded-lg shadow-xs flex items-center justify-center gap-1.5">
             <span>
               {showAllBSlots
-                ? `SISI KANAN (${rackConfig.rightPrefix}) - ${rackConfig.rightCount} SLOT`
-                : `SISI KANAN (${rackConfig.rightPrefix}) - ${rackConfig.primaryCount} SLOT UTAMA`}
+                ? `SISI KANAN (${rackConfig.rightPrefix}) · MAKS ${rackConfig.rightMaxPalletsPerBin} PALLET/BIN`
+                : `SISI KANAN (${rackConfig.rightPrefix}) · ${rackConfig.primaryCount} UTAMA (MAKS ${rackConfig.rightMaxPalletsPerBin}/BIN)`}
             </span>
             <ArrowDown className="w-3.5 h-3.5 opacity-80" />
           </div>
@@ -188,11 +381,19 @@ export const WarehouseBinViewer: React.FC<WarehouseBinViewerProps> = ({
 
             const itemsA = binMap.get(slotA) || [];
             const activeA = itemsA.filter((r) => r.status !== 'OUT');
+            const uniqueA = binUniqueCountMap.get(slotA) || 0;
+            const maxCapA = getBinMaxCapacity(slotA, activeWarehouse);
+            const isOverA = uniqueA > maxCapA;
+            const isFullA = uniqueA === maxCapA;
             const isFilledA = activeA.length > 0;
             const isSelectedA = selectedBin === slotA;
 
             const itemsB = slotB ? binMap.get(slotB) || [] : [];
             const activeB = itemsB.filter((r) => r.status !== 'OUT');
+            const uniqueB = slotB ? binUniqueCountMap.get(slotB) || 0 : 0;
+            const maxCapB = slotB ? getBinMaxCapacity(slotB, activeWarehouse) : rackConfig.rightMaxPalletsPerBin;
+            const isOverB = uniqueB > maxCapB;
+            const isFullB = uniqueB === maxCapB;
             const isFilledB = activeB.length > 0;
             const isSelectedB = selectedBin === slotB;
 
@@ -207,6 +408,10 @@ export const WarehouseBinViewer: React.FC<WarehouseBinViewerProps> = ({
                   className={`col-span-5 sm:col-span-5 p-3 rounded-xl border transition-all cursor-pointer flex flex-col justify-between ${
                     isSelectedA
                       ? 'ring-2 ring-blue-500 border-blue-500 bg-blue-50 dark:bg-blue-950/60'
+                      : isOverA
+                      ? 'bg-rose-50/90 dark:bg-rose-950/40 border-rose-400 dark:border-rose-700 hover:border-rose-500'
+                      : isFullA
+                      ? 'bg-amber-50/90 dark:bg-amber-950/40 border-amber-400 dark:border-amber-700 hover:border-amber-500'
                       : isFilledA
                       ? 'bg-emerald-50/90 dark:bg-emerald-950/40 border-emerald-300 dark:border-emerald-800 hover:border-emerald-400'
                       : itemsA.length > 0
@@ -214,20 +419,29 @@ export const WarehouseBinViewer: React.FC<WarehouseBinViewerProps> = ({
                       : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-800 hover:border-slate-300 dark:hover:border-slate-700'
                   }`}
                 >
-                  <div className="flex items-center justify-between text-xs font-mono">
+                  <div className="flex items-center justify-between gap-1 text-xs font-mono">
                     <span className="font-black text-sm text-slate-900 dark:text-white">
                       {slotA}
                     </span>
                     {isFilledA ? (
-                      <span className="text-[10px] font-bold text-emerald-800 dark:text-emerald-300 bg-emerald-100 dark:bg-emerald-900/60 px-2 py-0.5 rounded flex items-center gap-1">
-                        <Box className="w-3 h-3" /> {activeA.length} Pallet Sisa
+                      <span
+                        className={`text-[10px] font-bold px-2 py-0.5 rounded flex items-center gap-1 ${
+                          isOverA
+                            ? 'text-rose-800 dark:text-rose-200 bg-rose-100 dark:bg-rose-900/70'
+                            : isFullA
+                            ? 'text-amber-800 dark:text-amber-200 bg-amber-100 dark:bg-amber-900/70'
+                            : 'text-emerald-800 dark:text-emerald-300 bg-emerald-100 dark:bg-emerald-900/60'
+                        }`}
+                      >
+                        {isOverA ? <AlertTriangle className="w-3 h-3" /> : <Box className="w-3 h-3" />}
+                        {uniqueA}/{maxCapA} Pallet {isOverA ? '(OVER)' : isFullA ? '(PENUH)' : ''}
                       </span>
                     ) : itemsA.length > 0 ? (
                       <span className="text-[10px] font-bold text-amber-700 dark:text-amber-400 bg-amber-100 dark:bg-amber-950 px-2 py-0.5 rounded">
-                        Semua Diambil
+                        0/{maxCapA} (Diambil)
                       </span>
                     ) : (
-                      <span className="text-[10px] text-slate-400">Slot Kosong</span>
+                      <span className="text-[10px] text-slate-400">0/{maxCapA} Kosong</span>
                     )}
                   </div>
 
@@ -269,6 +483,10 @@ export const WarehouseBinViewer: React.FC<WarehouseBinViewerProps> = ({
                     className={`col-span-5 sm:col-span-5 p-3 rounded-xl border transition-all cursor-pointer flex flex-col justify-between ${
                       isSelectedB
                         ? 'ring-2 ring-blue-500 border-blue-500 bg-blue-50 dark:bg-blue-950/60'
+                        : isOverB
+                        ? 'bg-rose-50/90 dark:bg-rose-950/40 border-rose-400 dark:border-rose-700 hover:border-rose-500'
+                        : isFullB
+                        ? 'bg-amber-50/90 dark:bg-amber-950/40 border-amber-400 dark:border-amber-700 hover:border-amber-500'
                         : isFilledB
                         ? 'bg-emerald-50/90 dark:bg-emerald-950/40 border-emerald-300 dark:border-emerald-800 hover:border-emerald-400'
                         : itemsB.length > 0
@@ -276,7 +494,7 @@ export const WarehouseBinViewer: React.FC<WarehouseBinViewerProps> = ({
                         : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-800 hover:border-slate-300 dark:hover:border-slate-700'
                     }`}
                   >
-                    <div className="flex items-center justify-between text-xs font-mono">
+                    <div className="flex items-center justify-between gap-1 text-xs font-mono">
                       <div className="flex items-center gap-1.5">
                         <span className="font-black text-sm text-slate-900 dark:text-white">
                           {slotB}
@@ -288,15 +506,24 @@ export const WarehouseBinViewer: React.FC<WarehouseBinViewerProps> = ({
                         )}
                       </div>
                       {isFilledB ? (
-                        <span className="text-[10px] font-bold text-emerald-800 dark:text-emerald-300 bg-emerald-100 dark:bg-emerald-900/60 px-2 py-0.5 rounded flex items-center gap-1">
-                          <Box className="w-3 h-3" /> {activeB.length} Pallet Sisa
+                        <span
+                          className={`text-[10px] font-bold px-2 py-0.5 rounded flex items-center gap-1 ${
+                            isOverB
+                              ? 'text-rose-800 dark:text-rose-200 bg-rose-100 dark:bg-rose-900/70'
+                              : isFullB
+                              ? 'text-amber-800 dark:text-amber-200 bg-amber-100 dark:bg-amber-900/70'
+                              : 'text-emerald-800 dark:text-emerald-300 bg-emerald-100 dark:bg-emerald-900/60'
+                          }`}
+                        >
+                          {isOverB ? <AlertTriangle className="w-3 h-3" /> : <Box className="w-3 h-3" />}
+                          {uniqueB}/{maxCapB} Pallet {isOverB ? '(OVER)' : isFullB ? '(PENUH)' : ''}
                         </span>
                       ) : itemsB.length > 0 ? (
                         <span className="text-[10px] font-bold text-amber-700 dark:text-amber-400 bg-amber-100 dark:bg-amber-950 px-2 py-0.5 rounded">
-                          Semua Diambil
+                          0/{maxCapB} (Diambil)
                         </span>
                       ) : (
-                        <span className="text-[10px] text-slate-400">Slot Kosong</span>
+                        <span className="text-[10px] text-slate-400">0/{maxCapB} Kosong</span>
                       )}
                     </div>
 
@@ -333,7 +560,7 @@ export const WarehouseBinViewer: React.FC<WarehouseBinViewerProps> = ({
                       {rackConfig.rightPrefix}.{rowNumber}
                     </span>
                     <span className="text-[10px] font-mono italic">
-                      + Buka Slot {rackConfig.rightPrefix}.{rowNumber}
+                      + Buka Slot {rackConfig.rightPrefix}.{rowNumber} (Maks {maxCapB})
                     </span>
                   </div>
                 )}
