@@ -3,7 +3,9 @@ import {
   PalletRecord,
   SuratJalanRecord,
   MasterWarehouse,
+  MasterRoute,
   DEFAULT_MASTER_WAREHOUSES,
+  DEFAULT_MASTER_ROUTES,
   computePalletStockStatus,
   resolvePalletWarehouseLocation,
   resolveWarehouseForBin,
@@ -44,6 +46,7 @@ interface BinDetailModalProps {
   warehouseLabel?: string;
   records: PalletRecord[];
   masterWarehouses?: MasterWarehouse[];
+  masterRoutes?: MasterRoute[];
   suratJalanHistory?: SuratJalanRecord[];
   isOpen: boolean;
   onClose: () => void;
@@ -61,6 +64,7 @@ export const BinDetailModal: React.FC<BinDetailModalProps> = ({
   warehouseLabel,
   records,
   masterWarehouses = DEFAULT_MASTER_WAREHOUSES,
+  masterRoutes = DEFAULT_MASTER_ROUTES,
   suratJalanHistory = [],
   isOpen,
   onClose,
@@ -742,6 +746,7 @@ export const BinDetailModal: React.FC<BinDetailModalProps> = ({
           binCode={binCode}
           warehouseLabel={resolvedWarehouseLabel}
           records={itemsInBin}
+          masterRoutes={masterRoutes}
           onReorderPallets={onReorderPallets}
           onProcessOutbound={onProcessOutbound}
           onRestoreOutbound={onRestoreOutbound}

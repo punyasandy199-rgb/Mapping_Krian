@@ -7,8 +7,10 @@ import {
   WarehouseTransferEntry,
   MasterItem,
   MasterWarehouse,
+  MasterRoute,
   SuratJalanRecord,
   DEFAULT_MASTER_WAREHOUSES,
+  DEFAULT_MASTER_ROUTES,
   CANONICAL_WAREHOUSE_LOCATIONS,
   COMMON_UNITS,
   getWarehouseRackSlots,
@@ -70,6 +72,7 @@ interface PalletHistoryTableProps {
   records: PalletRecord[];
   masterItems?: MasterItem[];
   masterWarehouses?: MasterWarehouse[];
+  masterRoutes?: MasterRoute[];
   suratJalanHistory?: SuratJalanRecord[];
   onUpdateRecord?: (updated: PalletRecord) => Promise<void> | void;
   onReorderPallets?: (orderedRecords: PalletRecord[]) => Promise<void> | void;
@@ -93,6 +96,7 @@ export const PalletHistoryTable: React.FC<PalletHistoryTableProps> = ({
   records,
   masterItems = [],
   masterWarehouses = DEFAULT_MASTER_WAREHOUSES,
+  masterRoutes = DEFAULT_MASTER_ROUTES,
   suratJalanHistory = [],
   onUpdateRecord,
   onReorderPallets,
@@ -2964,6 +2968,7 @@ export const PalletHistoryTable: React.FC<PalletHistoryTableProps> = ({
             groupedBins.find((g) => g.binCode === binManifestTarget.binCode)?.items ??
             binManifestTarget.records
           }
+          masterRoutes={masterRoutes}
           onReorderPallets={onReorderPallets}
           onProcessOutbound={onProcessOutbound}
           onRestoreOutbound={onRestoreOutbound}

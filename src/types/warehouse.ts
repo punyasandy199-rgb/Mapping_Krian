@@ -212,7 +212,7 @@ export interface PalletRecord {
   monitorCheckedAt?: string; // Timestamp saat pallet ditandai Sudah Dicek di Monitoring Update
   // Outbound / Pengambilan Produk tracking
   status?: 'IN' | 'OUT'; // Defaults to 'IN'
-  tujuanPengambilan?: string; // 'SJA Sepanjang' | 'SJA Karawang' | 'SJA Sukodono' | 'SJA Semarang'
+  tujuanPengambilan?: string; // 'SJA Sepanjang' | 'SJA Karawang' | 'SJA Sukodono' | 'SJA Semarang' | 'Gd Krian' | 'Gd 137' | 'SJA 3' | custom
   tanggalPengambilan?: string; // ISO string / formatted date timestamp
   petugasPengambilan?: string;
   suratJalanId?: string; // ID Surat Jalan jika sudah dimuat
@@ -224,7 +224,10 @@ export const OUTBOUND_DESTINATIONS = [
   'SJA Sepanjang',
   'SJA Karawang',
   'SJA Sukodono',
-  'SJA Semarang'
+  'SJA Semarang',
+  'Gd Krian',
+  'Gd 137',
+  'SJA 3'
 ] as const;
 
 export type OutboundDestination = typeof OUTBOUND_DESTINATIONS[number];
@@ -305,6 +308,33 @@ export const DEFAULT_MASTER_ROUTES: MasterRoute[] = [
     alamat: 'Kawasan Industri Surya Cipta, Jl. Surya Lestari Kav. 1-2C, Telukjambe Timur, Karawang 41361',
     tipe: 'TUJUAN',
     tarifDefault: 4500000,
+    ppnPersen: 0
+  },
+  {
+    id: 'route-krian',
+    kodeLokasi: 'Gd Krian',
+    namaLokasi: 'PT. SANTOS JAYA ABADI - GUDANG KRIAN',
+    alamat: 'Krian, Sidoarjo, Jawa Timur',
+    tipe: 'KEDUA',
+    tarifDefault: 0,
+    ppnPersen: 0
+  },
+  {
+    id: 'route-gd137',
+    kodeLokasi: 'Gd 137',
+    namaLokasi: 'PT. SANTOS JAYA ABADI - GUDANG 137',
+    alamat: 'Gudang 137, Sidoarjo, Jawa Timur',
+    tipe: 'KEDUA',
+    tarifDefault: 0,
+    ppnPersen: 0
+  },
+  {
+    id: 'route-sja3',
+    kodeLokasi: 'SJA 3',
+    namaLokasi: 'PT. SANTOS JAYA ABADI - GUDANG SJA 3 (SUKODONO)',
+    alamat: 'Jl. Raya Panjunan No.KM 3, Panjunan, Kec. Sukodono, Kabupaten Sidoarjo, Jawa Timur 61258',
+    tipe: 'KEDUA',
+    tarifDefault: 0,
     ppnPersen: 0
   }
 ];

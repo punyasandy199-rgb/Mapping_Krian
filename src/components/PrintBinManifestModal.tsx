@@ -1,5 +1,10 @@
 import React, { useState, useMemo, useEffect } from 'react';
-import { PalletRecord, OUTBOUND_DESTINATIONS, OutboundDestination } from '../types/warehouse';
+import {
+  PalletRecord,
+  OUTBOUND_DESTINATIONS,
+  MasterRoute,
+  DEFAULT_MASTER_ROUTES
+} from '../types/warehouse';
 import { QrCodeRenderer } from './QrCodeRenderer';
 import { downloadBinManifestPdf, openBinManifestPdfInNewTab } from '../utils/pdfGenerator';
 import { exportPalletsToCsv } from '../utils/exporter';
@@ -30,6 +35,7 @@ interface PrintBinManifestModalProps {
   warehouseLabel?: string;
   isolatedScanMode?: boolean;
   records: PalletRecord[];
+  masterRoutes?: MasterRoute[];
   onReorderPallets?: (orderedRecords: PalletRecord[]) => Promise<void> | void;
   onProcessOutbound?: (palletIds: string[], destination: string, petugas?: string) => Promise<void> | void;
   onRestoreOutbound?: (palletIds: string[]) => Promise<void> | void;
@@ -42,6 +48,7 @@ export const PrintBinManifestModal: React.FC<PrintBinManifestModalProps> = ({
   warehouseLabel,
   isolatedScanMode = false,
   records,
+  masterRoutes = DEFAULT_MASTER_ROUTES,
   onReorderPallets,
   onProcessOutbound,
   onRestoreOutbound
@@ -70,9 +77,27 @@ export const PrintBinManifestModal: React.FC<PrintBinManifestModalProps> = ({
   // Outbound / Pengambilan Produk states
   const [selectedPalletIds, setSelectedPalletIds] = useState<Set<string>>(new Set());
   const [isPickingModalOpen, setIsPickingModalOpen] = useState(false);
-  const [selectedDestination, setSelectedDestination] = useState<OutboundDestination>('SJA Sepanjang');
+  const [selectedDestination, setSelectedDestination] = useState<string>('SJA Sepanjang');
+  const [customDestination, setCustomDestination] = useState<string>('');
   const [petugasName, setPetugasName] = useState('Petugas Lapangan');
   const [isSubmittingOutbound, setIsSubmittingOutbound] = useState(false);
+
+  const destinationOptions = useMemo(() => {
+    const seen = new Set<string>();
+    const options: string[] = [];
+    const addOpt = (val?: string) => {
+      const trimmed = (val || '').trim();
+      if (!trimmed) return;
+      const key = trimmed.toLowerCase();
+      if (!seen.has(key)) {
+        seen.add(key);
+        options.push(trimmed);
+      }
+    };
+    OUTBOUND_DESTINATIONS.forEach((d) => addOpt(d));
+    (masterRoutes || []).forEach((r) => addOpt(r.kodeLokasi));
+    return options;
+  }, [masterRoutes]);
 
   // Strict Bin Isolation: ALWAYS filter records strictly to this binCode
   const binOnlyRecords = useMemo(() => {
@@ -152,25 +177,37 @@ export const PrintBinManifestModal: React.FC<PrintBinManifestModalProps> = ({
   // Open the Outbound destination dialog
   const handleOpenPickingModal = () => {
     if (selectedPalletIds.size === 0) return;
+    setErrorMessage(null);
     setIsPickingModalOpen(true);
   };
 
   // Confirm Outbound
   const handleConfirmOutbound = async () => {
     if (selectedPalletIds.size === 0) return;
+    const finalDestination =
+      selectedDestination === '__CUSTOM__' ? customDestination.trim() : selectedDestination.trim();
+    if (!finalDestination) {
+      setErrorMessage('Mohon isi nama lokasi tujuan pengambilan terlebih dahulu.');
+      return;
+    }
+
     try {
       setIsSubmittingOutbound(true);
       const palletIdsArray = Array.from(selectedPalletIds);
 
       if (onProcessOutbound) {
-        await onProcessOutbound(palletIdsArray, selectedDestination, petugasName);
+        await onProcessOutbound(palletIdsArray, finalDestination, petugasName);
       }
 
       setSuccessMessage(
-        `${palletIdsArray.length} Pallet berhasil diproses OUT ke tujuan ${selectedDestination}!`
+        `${palletIdsArray.length} Pallet berhasil diproses OUT ke tujuan ${finalDestination}!`
       );
       setErrorMessage(null);
       setSelectedPalletIds(new Set());
+      setCustomDestination('');
+      if (selectedDestination === '__CUSTOM__') {
+        setSelectedDestination('SJA Sepanjang');
+      }
       setIsPickingModalOpen(false);
       setTimeout(() => setSuccessMessage(null), 4500);
     } catch (err) {
@@ -947,34 +984,37 @@ export const PrintBinManifestModal: React.FC<PrintBinManifestModalProps> = ({
               </div>
             </div>
 
-            {/* Fixed Choices of Destination (Pilihan: "SJA Sepanjang", "SJA Karawang", "SJA Sukodono", "SJA Semarang") */}
+            {/* Pilihan Tujuan Pengambilan (termasuk Gd Krian, Gd 137, SJA 3, Master Rute, & Ketik Manual) */}
             <div>
               <label className="text-xs font-bold text-slate-800 dark:text-slate-200 block mb-2">
                 Pilih Lokasi Tujuan Pengambilan Produk:
               </label>
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                {OUTBOUND_DESTINATIONS.map((dest) => {
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 max-h-60 overflow-y-auto pr-0.5">
+                {destinationOptions.map((dest) => {
                   const isChecked = selectedDestination === dest;
                   return (
                     <button
                       type="button"
                       key={dest}
-                      onClick={() => setSelectedDestination(dest)}
-                      className={`p-3.5 rounded-xl border text-left transition-all flex items-center justify-between ${
+                      onClick={() => {
+                        setSelectedDestination(dest);
+                        setErrorMessage(null);
+                      }}
+                      className={`p-3 rounded-xl border text-left transition-all flex items-center justify-between ${
                         isChecked
                           ? 'border-blue-600 bg-blue-50 dark:bg-blue-950/60 text-blue-900 dark:text-blue-100 shadow-xs ring-2 ring-blue-500'
                           : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800/80 text-slate-800 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800'
                       }`}
                     >
-                      <div className="flex items-center gap-2.5">
+                      <div className="flex items-center gap-2.5 min-w-0">
                         <MapPin
-                          className={`w-4 h-4 ${isChecked ? 'text-blue-600' : 'text-slate-400'}`}
+                          className={`w-4 h-4 shrink-0 ${isChecked ? 'text-blue-600' : 'text-slate-400'}`}
                         />
-                        <span className="text-xs sm:text-sm font-bold">{dest}</span>
+                        <span className="text-xs sm:text-sm font-bold truncate">{dest}</span>
                       </div>
                       <div
-                        className={`w-5 h-5 rounded-full border flex items-center justify-center ${
+                        className={`w-5 h-5 shrink-0 rounded-full border flex items-center justify-center ${
                           isChecked
                             ? 'border-blue-600 bg-blue-600 text-white'
                             : 'border-slate-300 dark:border-slate-600'
@@ -985,7 +1025,62 @@ export const PrintBinManifestModal: React.FC<PrintBinManifestModalProps> = ({
                     </button>
                   );
                 })}
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSelectedDestination('__CUSTOM__');
+                    setErrorMessage(null);
+                  }}
+                  className={`p-3 rounded-xl border text-left transition-all flex items-center justify-between sm:col-span-2 ${
+                    selectedDestination === '__CUSTOM__'
+                      ? 'border-blue-600 bg-blue-50 dark:bg-blue-950/60 text-blue-900 dark:text-blue-100 shadow-xs ring-2 ring-blue-500'
+                      : 'border-dashed border-slate-300 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-800/40 text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+                  }`}
+                >
+                  <div className="flex items-center gap-2.5">
+                    <MapPin
+                      className={`w-4 h-4 shrink-0 ${
+                        selectedDestination === '__CUSTOM__' ? 'text-blue-600' : 'text-slate-400'
+                      }`}
+                    />
+                    <span className="text-xs sm:text-sm font-bold">
+                      Tujuan Lainnya (Ketik Manual)
+                    </span>
+                  </div>
+                  <div
+                    className={`w-5 h-5 shrink-0 rounded-full border flex items-center justify-center ${
+                      selectedDestination === '__CUSTOM__'
+                        ? 'border-blue-600 bg-blue-600 text-white'
+                        : 'border-slate-300 dark:border-slate-600'
+                    }`}
+                  >
+                    {selectedDestination === '__CUSTOM__' && <Check className="w-3 h-3 stroke-[3]" />}
+                  </div>
+                </button>
               </div>
+
+              {selectedDestination === '__CUSTOM__' && (
+                <div className="mt-2.5">
+                  <input
+                    type="text"
+                    value={customDestination}
+                    onChange={(e) => {
+                      setCustomDestination(e.target.value);
+                      if (errorMessage) setErrorMessage(null);
+                    }}
+                    placeholder="Ketik nama gudang / tujuan pengambilan (mis: Gd 137, Gd Krian, dll)..."
+                    className="w-full px-3 py-2 text-xs bg-white dark:bg-slate-800 border border-blue-400 dark:border-blue-600 rounded-lg text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-blue-500"
+                    autoFocus
+                  />
+                </div>
+              )}
+
+              {errorMessage && (
+                <p className="mt-2 text-xs font-semibold text-red-600 dark:text-red-400">
+                  {errorMessage}
+                </p>
+              )}
             </div>
 
             {/* Operator info and timestamp preview */}

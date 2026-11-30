@@ -2478,6 +2478,7 @@ export default function App() {
           scanWarehouse?.locationGroup || 'Gd. KRIAN'
         }`}
         records={binOnlyRecords}
+        masterRoutes={masterRoutes}
         onReorderPallets={handleReorderPallets}
         onProcessOutbound={handleProcessOutbound}
         onRestoreOutbound={handleRestoreOutbound}
@@ -3192,6 +3193,7 @@ export default function App() {
               records={records}
               masterItems={masterItems}
               masterWarehouses={masterWarehouses}
+              masterRoutes={masterRoutes}
               suratJalanHistory={suratJalanHistory}
               onUpdateRecord={handleUpdateRecord}
               onReorderPallets={handleReorderPallets}
@@ -3429,6 +3431,7 @@ export default function App() {
         })()}
         records={records}
         masterWarehouses={masterWarehouses}
+        masterRoutes={masterRoutes}
         suratJalanHistory={suratJalanHistory}
         onReorderPallets={handleReorderPallets}
         onProcessOutbound={handleProcessOutbound}
@@ -3459,6 +3462,7 @@ export default function App() {
           return wh ? `${wh.namaGudang} · ${wh.locationGroup}` : activeWarehouse.namaGudang;
         })()}
         records={records}
+        masterRoutes={masterRoutes}
         onReorderPallets={handleReorderPallets}
         onProcessOutbound={handleProcessOutbound}
         onRestoreOutbound={handleRestoreOutbound}
