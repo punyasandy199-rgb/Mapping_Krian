@@ -22,7 +22,8 @@ import {
   resolvePalletWarehouseLocation,
   computePalletStockStatus,
   resolvePalletQcStatus,
-  deriveAsalPacking
+  deriveAsalPacking,
+  isSukodonoDestination
 } from '../types/warehouse';
 import { exportPalletsToCsv } from '../utils/exporter';
 import { sortBinRecordsByLoadingOrder } from '../utils/binSorting';
@@ -113,6 +114,7 @@ export const PalletHistoryTable: React.FC<PalletHistoryTableProps> = ({
   const [selectedStockFilter, setSelectedStockFilter] = useState<'ALL' | 'Ada' | 'Habis'>('ALL');
   const [selectedQcStatusFilter, setSelectedQcStatusFilter] = useState<'ALL' | PalletQcStatus>('ALL');
   const [selectedPackingFilter, setSelectedPackingFilter] = useState<'ALL' | 'Packing 1' | 'Packing 2'>('ALL');
+  const [selectedOperFilter, setSelectedOperFilter] = useState<'ALL' | 'OPER_SJA3' | 'OPER_ANY' | 'PENDING_BIN' | 'BELUM_SJ'>('ALL');
   const [displayMode, setDisplayMode] = useState<'per_bin' | 'flat'>('per_bin');
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [activePrintRecord, setActivePrintRecord] = useState<PalletRecord | null>(null);
@@ -615,7 +617,29 @@ export const PalletHistoryTable: React.FC<PalletHistoryTableProps> = ({
         packingLabel.includes(selectedPackingFilter) ||
         (item.batches || []).some((b) => deriveAsalPacking(b.noBatch) === selectedPackingFilter);
 
-      return matchSearch && matchBin && matchWh && matchStock && matchQc && matchPacking;
+      const isFromSja3Oper =
+        (item.operHistory || []).some((op) => isSukodonoDestination(op.dariGudang)) ||
+        Boolean(item.gudangAsal && isSukodonoDestination(item.gudangAsal) && ((item.operHistory?.length || 0) > 0 || isPalletPendingBinPlot(item))) ||
+        (item.status === 'OUT' && whLoc === 'SJA 3 (SJA Sukodono)');
+      const hasAnyOper = (item.operHistory || []).length > 0 || isPalletPendingBinPlot(item);
+      const isPendingSj =
+        (item.status === 'OUT' || isFromSja3Oper) &&
+        !item.suratJalanId &&
+        !item.noSuratJalan &&
+        !linkedSj;
+
+      const matchOper =
+        selectedOperFilter === 'ALL'
+          ? true
+          : selectedOperFilter === 'OPER_SJA3'
+          ? isFromSja3Oper
+          : selectedOperFilter === 'OPER_ANY'
+          ? hasAnyOper
+          : selectedOperFilter === 'PENDING_BIN'
+          ? isPalletPendingBinPlot(item)
+          : isPendingSj;
+
+      return matchSearch && matchBin && matchWh && matchStock && matchQc && matchPacking && matchOper;
     });
   }, [
     records,
@@ -625,9 +649,25 @@ export const PalletHistoryTable: React.FC<PalletHistoryTableProps> = ({
     selectedStockFilter,
     selectedQcStatusFilter,
     selectedPackingFilter,
+    selectedOperFilter,
     masterWarehouses,
     suratJalanHistory
   ]);
+
+  const operSja3Count = useMemo(() => {
+    return records.filter((item) => {
+      const whLoc = resolvePalletWarehouseLocation(item, masterWarehouses);
+      return (
+        (item.operHistory || []).some((op) => isSukodonoDestination(op.dariGudang)) ||
+        Boolean(
+          item.gudangAsal &&
+            isSukodonoDestination(item.gudangAsal) &&
+            ((item.operHistory?.length || 0) > 0 || isPalletPendingBinPlot(item))
+        ) ||
+        (item.status === 'OUT' && whLoc === 'SJA 3 (SJA Sukodono)')
+      );
+    }).length;
+  }, [records, masterWarehouses]);
 
   // Group filtered records by Bin (Auto-aggregating per Bin when new pallets are added)
   const groupedBins = useMemo(() => {
@@ -966,6 +1006,43 @@ export const PalletHistoryTable: React.FC<PalletHistoryTableProps> = ({
               <option value="Packing 1">Packing 1 (Batch A...)</option>
               <option value="Packing 2">Packing 2 (Batch B...)</option>
             </select>
+
+            {/* Filter Oper Gudang / SJA 3 */}
+            <select
+              value={selectedOperFilter}
+              onChange={(e) =>
+                setSelectedOperFilter(
+                  e.target.value as 'ALL' | 'OPER_SJA3' | 'OPER_ANY' | 'PENDING_BIN' | 'BELUM_SJ'
+                )
+              }
+              className={`text-xs font-semibold rounded-lg px-2.5 py-2 border focus:outline-none ${
+                selectedOperFilter !== 'ALL'
+                  ? 'bg-indigo-50 dark:bg-indigo-950/60 border-indigo-400 text-indigo-800 dark:text-indigo-200'
+                  : 'bg-slate-50 dark:bg-slate-950 border-slate-300 dark:border-slate-700 text-slate-800 dark:text-slate-200'
+              }`}
+              title="Filter data pallet oper gudang / stok dari SJA 3"
+            >
+              <option value="ALL">Semua Oper / Riwayat</option>
+              <option value="OPER_SJA3">Oper dari SJA 3 ({operSja3Count})</option>
+              <option value="OPER_ANY">Semua Oper Gudang</option>
+              <option value="PENDING_BIN">Belum Plot Bin</option>
+              <option value="BELUM_SJ">Belum Masuk Surat Jalan</option>
+            </select>
+
+            {operSja3Count > 0 && selectedOperFilter !== 'OPER_SJA3' && (
+              <button
+                type="button"
+                onClick={() => {
+                  setSelectedOperFilter('OPER_SJA3');
+                  setDisplayMode('flat');
+                }}
+                className="flex items-center gap-1.5 px-2.5 py-2 rounded-lg bg-indigo-50 hover:bg-indigo-100 dark:bg-indigo-950/50 border border-indigo-300 dark:border-indigo-800 text-indigo-700 dark:text-indigo-300 text-xs font-bold cursor-pointer"
+                title="Klik untuk langsung melihat semua pallet hasil oper gudang dari stock SJA 3"
+              >
+                <ArrowRightLeft className="w-3.5 h-3.5" />
+                <span>Lihat Oper SJA 3 ({operSja3Count})</span>
+              </button>
+            )}
 
             {/* Display Mode Switch: Per Bin vs Flat Table */}
             <div className="flex items-center p-0.5 bg-slate-100 dark:bg-slate-800 rounded-lg border border-slate-200 dark:border-slate-700 text-xs">

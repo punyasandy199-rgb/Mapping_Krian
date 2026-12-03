@@ -11,6 +11,7 @@ import {
   SuratJalanItemLine,
   BlacklistRecord,
   isSukodonoDestination,
+  isPalletPendingBinPlot,
   resolvePalletWarehouseLocation
 } from '../types/warehouse';
 import {
@@ -46,7 +47,8 @@ import {
   AlertTriangle,
   FileSpreadsheet,
   Lock,
-  QrCode
+  QrCode,
+  ArrowRightLeft
 } from 'lucide-react';
 import { SuratJalanPrintModal, SuratJalanPrintModel } from './SuratJalanPrintModal';
 import { getPalletBatches } from '../utils/batchCalculator';
@@ -210,6 +212,7 @@ interface ManualItemEntry {
   namaBarang: string;
   qtyBox: string;
   beratPerBoxKg: string;
+  totalKgManual: string;
 }
 
 function formatDateOnlyIndoFromDate(d: Date): string {
@@ -340,8 +343,11 @@ export const SuratJalanView: React.FC<SuratJalanViewProps> = ({
 
   // Input barang manual per SJ ketika tidak ada pallet yang dipilih
   const [manualItemsBySj, setManualItemsBySj] = useState<Record<number, ManualItemEntry[]>>({});
+  // Override manual Qty (Kg) pada Ringkasan Barang ketika pallet dipilih (key: `${sjIdx}::${itemKey}`)
+  const [manualSummaryKgOverrides, setManualSummaryKgOverrides] = useState<Record<string, string>>({});
 
   // Filter options for matching taken pallets
+  const [createPalletFilterMode, setCreatePalletFilterMode] = useState<'MATCH_ROUTE' | 'OPER_SJA3' | 'ALL_READY'>('MATCH_ROUTE');
   const [filterByDate, setFilterByDate] = useState<boolean>(false);
   const [selectedGudangFilter, setSelectedGudangFilter] = useState<string>('ALL');
   const [selectedBinFilter, setSelectedBinFilter] = useState<string>('ALL');
@@ -361,6 +367,9 @@ export const SuratJalanView: React.FC<SuratJalanViewProps> = ({
   const [editError, setEditError] = useState<string | null>(null);
   const [isSavingEdit, setIsSavingEdit] = useState<boolean>(false);
   const [editSuccessMsg, setEditSuccessMsg] = useState<string | null>(null);
+  const [editPalletFilter, setEditPalletFilter] = useState<'ALL' | 'OPER_SJA3' | 'OUT' | 'LINKED'>('ALL');
+  const [editPalletSearch, setEditPalletSearch] = useState<string>('');
+  const [editAutoSyncItems, setEditAutoSyncItems] = useState<boolean>(true);
 
   // Delete confirmation state (Riwayat Surat Jalan)
   const [confirmDeleteSjId, setConfirmDeleteSjId] = useState<string | null>(null);
@@ -744,10 +753,52 @@ export const SuratJalanView: React.FC<SuratJalanViewProps> = ({
     return false;
   };
 
-  // Base outbound pallets matching destination & date (pallet yang sudah diambil/punya SJ langsung dihilangkan)
-  // Juga menyertakan pallet hasil oper dari Gd Krian / Gd 137 ke SJA 3 (Sukodono) agar bisa langsung diteruskan ke SJA Karawang, SJA Sepanjang, SJA Semarang
+  // Pallet yang sudah dioper gudang dari stock di SJA 3 (baik masih pending plot maupun sudah masuk gudang tujuan) atau OUT dari SJA 3
+  const isOperedFromSja3 = (rec: PalletRecord): boolean => {
+    const whLoc = resolvePalletWarehouseLocation(rec, masterWarehouses);
+    return (
+      (rec.operHistory || []).some((op) => isSukodonoDestination(op.dariGudang)) ||
+      Boolean(
+        rec.gudangAsal &&
+          isSukodonoDestination(rec.gudangAsal) &&
+          ((rec.operHistory?.length || 0) > 0 || isPalletPendingBinPlot(rec))
+      ) ||
+      (rec.status === 'OUT' && whLoc === 'SJA 3 (SJA Sukodono)')
+    );
+  };
+
+  const matchDestText = (candidate: string | undefined, targetKode: string, targetNama: string): boolean => {
+    const cleanCand = (candidate || '').toLowerCase().replace(/\bgudang\b|\bgd\.?\b/g, '').trim();
+    if (!cleanCand) return false;
+    const cleanKode = targetKode.replace(/\bgudang\b|\bgd\.?\b/g, '').trim();
+    const cleanNama = targetNama.replace(/pt\.?\s*santos\s*jaya\s*abadi|gudang\s*konversi\s*\d*|\bgudang\b|\bgd\.?\b/gi, '').trim();
+    if (cleanKode && (cleanCand.includes(cleanKode) || cleanKode.includes(cleanCand))) return true;
+    if (cleanNama && cleanNama.length >= 3 && (cleanCand.includes(cleanNama) || cleanNama.includes(cleanCand))) return true;
+    return false;
+  };
+
+  const unlinkedOperSja3Count = useMemo(() => {
+    return records.filter((rec) => {
+      if (rec.suratJalanId || rec.noSuratJalan || assignedPalletIdsFromHistory.has(rec.id)) {
+        return false;
+      }
+      return isOperedFromSja3(rec);
+    }).length;
+  }, [records, assignedPalletIdsFromHistory, masterWarehouses]);
+
+  const unlinkedAllReadyCount = useMemo(() => {
+    return records.filter((rec) => {
+      if (rec.suratJalanId || rec.noSuratJalan || assignedPalletIdsFromHistory.has(rec.id)) {
+        return false;
+      }
+      return rec.status === 'OUT' || isOperSukodonoTransit(rec) || isOperedFromSja3(rec);
+    }).length;
+  }, [records, assignedPalletIdsFromHistory, masterWarehouses]);
+
+  // Base outbound & oper pallets matching destination & date (pallet yang sudah masuk SJ otomatis dihilangkan)
   const baseOutboundPallets = useMemo(() => {
     const targetKode = ruteTujuanObj ? ruteTujuanObj.kodeLokasi.toLowerCase().trim() : '';
+    const targetNama = ruteTujuanObj ? ruteTujuanObj.namaLokasi.toLowerCase().trim() : '';
     const targetIsSukodono = isSukodonoDestination(targetKode);
 
     return records.filter((rec) => {
@@ -757,16 +808,26 @@ export const SuratJalanView: React.FC<SuratJalanViewProps> = ({
       }
 
       const transitOper = isOperSukodonoTransit(rec);
-      if (rec.status !== 'OUT' && !transitOper) return false;
+      const operFromSja3 = isOperedFromSja3(rec);
+      if (rec.status !== 'OUT' && !transitOper && !operFromSja3) return false;
 
-      if (targetKode) {
-        const recTujuan = (rec.tujuanPengambilan || '').toLowerCase().trim();
+      if (createPalletFilterMode === 'OPER_SJA3') {
+        if (!operFromSja3) return false;
+      } else if (createPalletFilterMode === 'MATCH_ROUTE' && targetKode) {
+        const lastOper =
+          rec.operHistory && rec.operHistory.length > 0
+            ? rec.operHistory[rec.operHistory.length - 1]
+            : undefined;
         const matchDirect =
           rec.status === 'OUT' &&
-          Boolean(recTujuan) &&
-          (recTujuan.includes(targetKode) || targetKode.includes(recTujuan));
+          matchDestText(rec.tujuanPengambilan, targetKode, targetNama);
         const matchForwardTransit = transitOper && !targetIsSukodono;
-        if (!matchDirect && !matchForwardTransit) return false;
+        const matchOperSja3Dest =
+          operFromSja3 &&
+          (matchDestText(lastOper?.keGudang, targetKode, targetNama) ||
+            matchDestText(rec.lokasiGudang, targetKode, targetNama) ||
+            matchDestText(rec.tujuanPengambilan, targetKode, targetNama));
+        if (!matchDirect && !matchForwardTransit && !matchOperSja3Dest) return false;
       }
 
       if (filterByDate) {
@@ -780,7 +841,15 @@ export const SuratJalanView: React.FC<SuratJalanViewProps> = ({
 
       return true;
     });
-  }, [records, ruteTujuanObj, filterByDate, tanggalInput, assignedPalletIdsFromHistory, masterWarehouses]);
+  }, [
+    records,
+    ruteTujuanObj,
+    filterByDate,
+    tanggalInput,
+    assignedPalletIdsFromHistory,
+    masterWarehouses,
+    createPalletFilterMode
+  ]);
 
   // Available Gudang options (Gudang 1-5 + SJA 3 + any detected Gudang from outbound pallets)
   const gudangFilterOptions = useMemo(() => {
@@ -1195,7 +1264,8 @@ export const SuratJalanView: React.FC<SuratJalanViewProps> = ({
     kodeItem: '',
     namaBarang: '',
     qtyBox: '',
-    beratPerBoxKg: '30'
+    beratPerBoxKg: '30',
+    totalKgManual: ''
   });
 
   const getManualRowsForSj = (sjIdx: number): ManualItemEntry[] => {
@@ -1209,7 +1279,8 @@ export const SuratJalanView: React.FC<SuratJalanViewProps> = ({
         kodeItem: '',
         namaBarang: '',
         qtyBox: '',
-        beratPerBoxKg: '30'
+        beratPerBoxKg: '30',
+        totalKgManual: ''
       }
     ];
   };
@@ -1295,14 +1366,20 @@ export const SuratJalanView: React.FC<SuratJalanViewProps> = ({
       if (!nama || qty <= 0) return;
 
       const kode = r.kodeItem.trim().toUpperCase();
-      const rowKg = Math.round(qty * beratPerBox * 100) / 100;
+      const rawManualKg = (r.totalKgManual || '').trim();
+      const parsedManualKg = rawManualKg !== '' ? parseFloat(rawManualKg) : NaN;
+      const hasManualKg = rawManualKg !== '' && !isNaN(parsedManualKg) && parsedManualKg >= 0;
+      const rowKg = hasManualKg
+        ? Math.round(parsedManualKg * 100) / 100
+        : Math.round(qty * beratPerBox * 100) / 100;
       summaryList.push({
         kodeItem: kode || '-',
         namaBarang: nama,
         detailBarang: kode ? `${kode} (1 X ${beratPerBox} KG)` : `(1 X ${beratPerBox} KG)`,
         qtyBox: qty,
         beratPerBoxKg: beratPerBox,
-        totalKg: rowKg
+        totalKg: rowKg,
+        ...(hasManualKg ? { isManualTotalKg: true } : {})
       });
       totalBox += qty;
       totalKg += rowKg;
@@ -1321,11 +1398,29 @@ export const SuratJalanView: React.FC<SuratJalanViewProps> = ({
       const sjPallets = records.filter((r) => palletAssignments[r.id] === idx);
       if (sjPallets.length > 0) {
         const summary = buildItemsSummaryForPallets(sjPallets);
+        const itemsWithOverrides = summary.itemsSummary.map((it) => {
+          const overrideKey = `${idx}::${(it.kodeItem || it.namaBarang).toUpperCase()}`;
+          const rawManual = manualSummaryKgOverrides[overrideKey];
+          if (rawManual !== undefined && rawManual.trim() !== '') {
+            const parsedVal = parseFloat(rawManual);
+            if (!isNaN(parsedVal) && parsedVal >= 0) {
+              return {
+                ...it,
+                totalKg: Math.round(parsedVal * 100) / 100,
+                isManualTotalKg: true
+              };
+            }
+          }
+          return it;
+        });
+        const adjustedTotalKg = itemsWithOverrides.reduce((s, it) => s + (Number(it.totalKg) || 0), 0);
         return {
           sjIndex: idx,
           pallets: sjPallets,
           isManual: false,
-          ...summary
+          itemsSummary: itemsWithOverrides,
+          grandTotalBox: summary.grandTotalBox,
+          grandTotalKg: Math.round(adjustedTotalKg * 100) / 100
         };
       }
       const manualRows = manualItemsBySj[idx] || [];
@@ -1337,7 +1432,7 @@ export const SuratJalanView: React.FC<SuratJalanViewProps> = ({
         ...manualSummary
       };
     });
-  }, [jumlahSuratJalan, records, palletAssignments, masterItems, manualItemsBySj]);
+  }, [jumlahSuratJalan, records, palletAssignments, masterItems, manualItemsBySj, manualSummaryKgOverrides]);
 
   const totalAssignedPallets = useMemo(
     () => perSjSummaries.reduce((sum, s) => sum + s.pallets.length, 0),
@@ -1465,6 +1560,7 @@ export const SuratJalanView: React.FC<SuratJalanViewProps> = ({
       );
       setPalletAssignments({});
       setManualItemsBySj({});
+      setManualSummaryKgOverrides({});
       setAutoFilledMetaBySlot({});
       setOpenNopolDropdownIdx(null);
       setExpandedHistorySlotIdx(null);
@@ -1575,6 +1671,9 @@ export const SuratJalanView: React.FC<SuratJalanViewProps> = ({
   const handleOpenEditModal = (sj: SuratJalanRecord) => {
     setEditError(null);
     setEditSuccessMsg(null);
+    setEditPalletFilter('ALL');
+    setEditPalletSearch('');
+    setEditAutoSyncItems(true);
     const clonedItems: SuratJalanItemLine[] = (sj.itemsSummary || []).map((item) => ({
       ...item,
       kodeItem: (item.kodeItem || '').toUpperCase(),
@@ -1601,6 +1700,117 @@ export const SuratJalanView: React.FC<SuratJalanViewProps> = ({
     setEditPpnText(String(sj.ppnPersen ?? 0).replace('.', ','));
   };
 
+  // Daftar pallet kandidat pada Edit Surat Jalan (pallet terpasang + pallet OUT / Oper SJA 3 yg belum masuk SJ lain)
+  const editCandidatePallets = useMemo(() => {
+    if (!editingRecord) return [];
+    const otherSjPalletIds = new Set<string>();
+    suratJalanHistory.forEach((sj) => {
+      if (sj.id !== editingRecord.id) {
+        sj.palletIds?.forEach((pid) => otherSjPalletIds.add(pid));
+      }
+    });
+    const linkedSet = new Set(editingRecord.palletIds || []);
+
+    return records
+      .filter((p) => {
+        const isLinkedHere = linkedSet.has(p.id) || p.suratJalanId === editingRecord.id;
+        if (isLinkedHere) return true;
+        const isAssignedElsewhere =
+          Boolean(p.suratJalanId && p.suratJalanId !== editingRecord.id) ||
+          Boolean(p.noSuratJalan && p.noSuratJalan !== editingRecord.noSuratJalan) ||
+          otherSjPalletIds.has(p.id);
+        if (isAssignedElsewhere) return false;
+        return p.status === 'OUT' || isOperedFromSja3(p) || isOperSukodonoTransit(p);
+      })
+      .sort((a, b) => {
+        const aLinked = linkedSet.has(a.id) ? 0 : 1;
+        const bLinked = linkedSet.has(b.id) ? 0 : 1;
+        if (aLinked !== bLinked) return aLinked - bLinked;
+        const aOper = isOperedFromSja3(a) ? 0 : 1;
+        const bOper = isOperedFromSja3(b) ? 0 : 1;
+        if (aOper !== bOper) return aOper - bOper;
+        return (a.nomorPallet || '').localeCompare(b.nomorPallet || '', undefined, { numeric: true });
+      });
+  }, [editingRecord, records, suratJalanHistory, masterWarehouses]);
+
+  const rebuildItemsSummaryWithManualPreserved = (
+    nextPalletIds: string[],
+    prevItems: SuratJalanItemLine[]
+  ) => {
+    const selectedPallets = records.filter((p) => nextPalletIds.includes(p.id));
+    if (selectedPallets.length === 0) {
+      return null;
+    }
+    const rebuilt = buildItemsSummaryForPallets(selectedPallets);
+    const mergedItems = rebuilt.itemsSummary.map((newIt) => {
+      const prevMatch = prevItems.find(
+        (oldIt) =>
+          (oldIt.kodeItem && newIt.kodeItem && oldIt.kodeItem.toUpperCase() === newIt.kodeItem.toUpperCase()) ||
+          oldIt.namaBarang.trim().toUpperCase() === newIt.namaBarang.trim().toUpperCase()
+      );
+      if (prevMatch?.isManualTotalKg) {
+        return {
+          ...newIt,
+          totalKg: prevMatch.totalKg,
+          isManualTotalKg: true
+        };
+      }
+      return newIt;
+    });
+    const grandTotalBox = mergedItems.reduce((s, it) => s + (Number(it.qtyBox) || 0), 0);
+    const grandTotalKg = Math.round(mergedItems.reduce((s, it) => s + (Number(it.totalKg) || 0), 0) * 100) / 100;
+    return {
+      itemsSummary: mergedItems,
+      grandTotalBox,
+      grandTotalKg
+    };
+  };
+
+  const handleToggleEditPallet = (palletId: string) => {
+    setEditingRecord((prev) => {
+      if (!prev) return prev;
+      const currentSet = new Set(prev.palletIds || []);
+      if (currentSet.has(palletId)) {
+        currentSet.delete(palletId);
+      } else {
+        currentSet.add(palletId);
+      }
+      const nextIds = Array.from(currentSet);
+      if (editAutoSyncItems) {
+        const synced = rebuildItemsSummaryWithManualPreserved(nextIds, prev.itemsSummary);
+        if (synced) {
+          return {
+            ...prev,
+            palletIds: nextIds,
+            itemsSummary: synced.itemsSummary,
+            grandTotalBox: synced.grandTotalBox,
+            grandTotalKg: synced.grandTotalKg
+          };
+        }
+      }
+      return {
+        ...prev,
+        palletIds: nextIds
+      };
+    });
+  };
+
+  const handleApplyEditPalletsToItems = () => {
+    setEditingRecord((prev) => {
+      if (!prev) return prev;
+      const nextIds = prev.palletIds || [];
+      if (nextIds.length === 0) return prev;
+      const synced = rebuildItemsSummaryWithManualPreserved(nextIds, prev.itemsSummary);
+      if (!synced) return prev;
+      return {
+        ...prev,
+        itemsSummary: synced.itemsSummary,
+        grandTotalBox: synced.grandTotalBox,
+        grandTotalKg: synced.grandTotalKg
+      };
+    });
+  };
+
   const handleUpdateEditItemRow = (idx: number, patch: Partial<SuratJalanItemLine>) => {
     const normalizedPatch: Partial<SuratJalanItemLine> = { ...patch };
     if (typeof normalizedPatch.namaBarang === 'string') {
@@ -1619,13 +1829,30 @@ export const SuratJalanView: React.FC<SuratJalanViewProps> = ({
         const merged = { ...item, ...normalizedPatch };
         const qty = Number(merged.qtyBox) || 0;
         const berat = Number(merged.beratPerBoxKg) || 0;
+
+        // Jika Qty (Kg) diisi manual -> pengali dari Qty Box tidak berlaku; jika dikosongkan (isManualTotalKg = false) -> pengali berlaku
+        if (normalizedPatch.isManualTotalKg === false) {
+          return {
+            ...merged,
+            isManualTotalKg: false,
+            totalKg: Math.round(qty * berat * 100) / 100
+          };
+        }
+        if (normalizedPatch.isManualTotalKg === true || merged.isManualTotalKg) {
+          return {
+            ...merged,
+            isManualTotalKg: true,
+            totalKg: Math.round((Number(merged.totalKg) || 0) * 100) / 100
+          };
+        }
         return {
           ...merged,
+          isManualTotalKg: false,
           totalKg: Math.round(qty * berat * 100) / 100
         };
       });
       const grandTotalBox = nextItems.reduce((sum, it) => sum + (Number(it.qtyBox) || 0), 0);
-      const grandTotalKg = nextItems.reduce((sum, it) => sum + (Number(it.totalKg) || 0), 0);
+      const grandTotalKg = Math.round(nextItems.reduce((sum, it) => sum + (Number(it.totalKg) || 0), 0) * 100) / 100;
       return {
         ...prev,
         itemsSummary: nextItems,
@@ -1653,7 +1880,7 @@ export const SuratJalanView: React.FC<SuratJalanViewProps> = ({
         ...prev,
         itemsSummary: nextItems,
         grandTotalBox: nextItems.reduce((sum, it) => sum + (Number(it.qtyBox) || 0), 0),
-        grandTotalKg: nextItems.reduce((sum, it) => sum + (Number(it.totalKg) || 0), 0)
+        grandTotalKg: Math.round(nextItems.reduce((sum, it) => sum + (Number(it.totalKg) || 0), 0) * 100) / 100
       };
     });
   };
@@ -1666,7 +1893,7 @@ export const SuratJalanView: React.FC<SuratJalanViewProps> = ({
         ...prev,
         itemsSummary: nextItems,
         grandTotalBox: nextItems.reduce((sum, it) => sum + (Number(it.qtyBox) || 0), 0),
-        grandTotalKg: nextItems.reduce((sum, it) => sum + (Number(it.totalKg) || 0), 0)
+        grandTotalKg: Math.round(nextItems.reduce((sum, it) => sum + (Number(it.totalKg) || 0), 0) * 100) / 100
       };
     });
   };
@@ -1679,15 +1906,24 @@ export const SuratJalanView: React.FC<SuratJalanViewProps> = ({
       .map((it) => {
         const qty = Number(it.qtyBox) || 0;
         const berat = Number(it.beratPerBoxKg) || 0;
-        return {
+        const useManualKg = Boolean(it.isManualTotalKg);
+        const computedTotalKg = useManualKg
+          ? Math.round((Number(it.totalKg) || 0) * 100) / 100
+          : Math.round(qty * berat * 100) / 100;
+        const cleanedLine: SuratJalanItemLine = {
           ...it,
           namaBarang: it.namaBarang.trim().toUpperCase(),
           kodeItem: (it.kodeItem || '-').trim().toUpperCase(),
           detailBarang: (it.detailBarang.trim() || `(1 X ${berat} KG)`).toUpperCase(),
           qtyBox: qty,
           beratPerBoxKg: berat,
-          totalKg: Math.round(qty * berat * 100) / 100
+          totalKg: computedTotalKg,
+          isManualTotalKg: useManualKg
         };
+        if (!useManualKg) {
+          delete cleanedLine.isManualTotalKg;
+        }
+        return cleanedLine;
       })
       .filter((it) => it.namaBarang !== '' || it.qtyBox > 0);
 
@@ -1704,7 +1940,7 @@ export const SuratJalanView: React.FC<SuratJalanViewProps> = ({
       const tarifVal = Number(editingRecord.tarif) || 0;
       const ppnVal = Number(editingRecord.ppnPersen) || 0;
       const grandTotalBox = cleanedItems.reduce((sum, it) => sum + it.qtyBox, 0);
-      const grandTotalKg = cleanedItems.reduce((sum, it) => sum + it.totalKg, 0);
+      const grandTotalKg = Math.round(cleanedItems.reduce((sum, it) => sum + it.totalKg, 0) * 100) / 100;
       const formattedSjNo = editingRecord.noSuratJalan.trim().toUpperCase();
       const formattedNopol =
         formatNopolPlate(editingRecord.noPolisi) || editingRecord.noPolisi.trim().toUpperCase();
@@ -1774,6 +2010,7 @@ export const SuratJalanView: React.FC<SuratJalanViewProps> = ({
       .map((it) => {
         const qty = Number(it.qtyBox) || 0;
         const berat = Number(it.beratPerBoxKg) || 0;
+        const useManualKg = Boolean(it.isManualTotalKg);
         return {
           ...it,
           namaBarang: it.namaBarang.trim(),
@@ -1781,7 +2018,9 @@ export const SuratJalanView: React.FC<SuratJalanViewProps> = ({
           detailBarang: it.detailBarang.trim() || `(1 X ${berat} KG)`,
           qtyBox: qty,
           beratPerBoxKg: berat,
-          totalKg: Math.round(qty * berat * 100) / 100
+          totalKg: useManualKg
+            ? Math.round((Number(it.totalKg) || 0) * 100) / 100
+            : Math.round(qty * berat * 100) / 100
         };
       })
       .filter((it) => it.namaBarang !== '' || it.qtyBox > 0);
@@ -2925,21 +3164,58 @@ export const SuratJalanView: React.FC<SuratJalanViewProps> = ({
             <div className="flex flex-col gap-3 pb-3 border-b border-slate-200 dark:border-slate-800">
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                 <div>
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
                     <h3 className="text-sm font-bold text-slate-900 dark:text-white">
-                      List Pallet Diambil (Tujuan: {ruteTujuanObj?.kodeLokasi || 'Semua'})
+                      List Pallet Diambil (Tujuan: {createPalletFilterMode === 'OPER_SJA3' ? 'Oper dari SJA 3' : createPalletFilterMode === 'ALL_READY' ? 'Semua Belum Masuk SJ' : ruteTujuanObj?.kodeLokasi || 'Semua'})
                     </h3>
-                    <span className="px-2 py-0.5 rounded-full text-xs font-semibold bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300">
+                    <span className="px-2 py-0.5 rounded-md text-xs font-semibold bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300">
                       {availableOutboundPallets.length} Pallet Siap Muat
                     </span>
                   </div>
                   <p className="text-xs text-slate-500 mt-0.5">
-                    Centang pallet yang akan dibawa oleh armada ini (opsional — Surat Jalan tetap bisa dicetak walau tidak ada pallet yang dipilih)
+                    Centang pallet yang akan dibawa oleh armada ini (termasuk pallet hasil Oper Gudang dari SJA 3 yang belum masuk Surat Jalan)
                   </p>
                 </div>
 
-                {/* Date filter checkbox (pallet yang sudah masuk SJ otomatis dihilangkan) */}
-                <div className="flex flex-wrap items-center gap-3">
+                {/* Date filter checkbox & sumber pallet tabs */}
+                <div className="flex flex-wrap items-center gap-2.5">
+                  <div className="inline-flex items-center p-0.5 rounded-lg bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-[11px]">
+                    <button
+                      type="button"
+                      onClick={() => setCreatePalletFilterMode('MATCH_ROUTE')}
+                      className={`px-2.5 py-1 rounded-md font-semibold transition-colors cursor-pointer ${
+                        createPalletFilterMode === 'MATCH_ROUTE'
+                          ? 'bg-white dark:bg-slate-900 text-blue-700 dark:text-blue-300 shadow-xs'
+                          : 'text-slate-600 dark:text-slate-300 hover:text-slate-900'
+                      }`}
+                    >
+                      Sesuai Tujuan
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setCreatePalletFilterMode('OPER_SJA3')}
+                      className={`px-2.5 py-1 rounded-md font-semibold transition-colors cursor-pointer flex items-center gap-1 ${
+                        createPalletFilterMode === 'OPER_SJA3'
+                          ? 'bg-indigo-600 text-white shadow-xs'
+                          : 'text-indigo-700 dark:text-indigo-300 hover:bg-indigo-50 dark:hover:bg-indigo-950/50'
+                      }`}
+                    >
+                      <ArrowRightLeft className="w-3 h-3" />
+                      <span>Oper SJA 3 ({unlinkedOperSja3Count})</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setCreatePalletFilterMode('ALL_READY')}
+                      className={`px-2.5 py-1 rounded-md font-semibold transition-colors cursor-pointer ${
+                        createPalletFilterMode === 'ALL_READY'
+                          ? 'bg-white dark:bg-slate-900 text-blue-700 dark:text-blue-300 shadow-xs'
+                          : 'text-slate-600 dark:text-slate-300 hover:text-slate-900'
+                      }`}
+                    >
+                      Semua ({unlinkedAllReadyCount})
+                    </button>
+                  </div>
+
                   <label className="flex items-center gap-1.5 text-xs text-slate-600 dark:text-slate-300 cursor-pointer">
                     <input
                       type="checkbox"
@@ -3179,11 +3455,15 @@ export const SuratJalanView: React.FC<SuratJalanViewProps> = ({
                             <td className="py-2.5 px-3 font-mono font-bold text-slate-900 dark:text-slate-100">
                               <div className="flex flex-wrap items-center gap-1.5">
                                 <span>{pallet.nomorPallet}</span>
-                                {isOperSukodonoTransit(pallet) && (
+                                {isOperedFromSja3(pallet) ? (
+                                  <span className="font-sans text-[10px] font-bold px-1.5 py-0.5 rounded bg-indigo-100 dark:bg-indigo-950 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800 whitespace-nowrap">
+                                    Oper SJA 3 &rarr; {pallet.operHistory?.[pallet.operHistory.length - 1]?.keGudang || pallet.lokasiGudang || pallet.tujuanPengambilan || '-'}
+                                  </span>
+                                ) : isOperSukodonoTransit(pallet) ? (
                                   <span className="font-sans text-[10px] font-bold px-1.5 py-0.5 rounded bg-indigo-100 dark:bg-indigo-950 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800 whitespace-nowrap">
                                     Operan SJA 3 &rarr; Siap Teruskan
                                   </span>
-                                )}
+                                ) : null}
                               </div>
                             </td>
                             <td className="py-2.5 px-3 font-mono font-semibold text-blue-600 dark:text-blue-400">
@@ -3323,7 +3603,12 @@ export const SuratJalanView: React.FC<SuratJalanViewProps> = ({
                               const qtyVal = parseFloat(row.qtyBox) || 0;
                               const beratVal = parseFloat(row.beratPerBoxKg);
                               const effectiveBerat = !isNaN(beratVal) && beratVal >= 0 ? beratVal : 30;
-                              const rowTotalKg = qtyVal * effectiveBerat;
+                              const rawManualKg = (row.totalKgManual || '').trim();
+                              const parsedManualKg = rawManualKg !== '' ? parseFloat(rawManualKg) : NaN;
+                              const hasManualKg = rawManualKg !== '' && !isNaN(parsedManualKg) && parsedManualKg >= 0;
+                              const rowTotalKg = hasManualKg
+                                ? Math.round(parsedManualKg * 100) / 100
+                                : Math.round(qtyVal * effectiveBerat * 100) / 100;
                               const selectedMaster = masterItems.find(
                                 (m) =>
                                   m.id === row.masterItemId ||
@@ -3340,7 +3625,7 @@ export const SuratJalanView: React.FC<SuratJalanViewProps> = ({
                                   key={row.id}
                                   className="grid grid-cols-1 md:grid-cols-12 gap-2 items-end bg-slate-50/70 dark:bg-slate-800/40 p-2.5 rounded-lg border border-slate-200 dark:border-slate-700/70 text-xs"
                                 >
-                                  <div className="md:col-span-5">
+                                  <div className="md:col-span-4">
                                     <label className="block text-[10px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
                                       Nama Barang (Sesuai Master Barang) *
                                     </label>
@@ -3374,7 +3659,7 @@ export const SuratJalanView: React.FC<SuratJalanViewProps> = ({
                                     )}
                                   </div>
 
-                                  <div className="md:col-span-3">
+                                  <div className="md:col-span-2">
                                     <label className="block text-[10px] font-semibold text-slate-600 dark:text-slate-300 mb-1">
                                       Kode Item / Detail
                                     </label>
@@ -3386,14 +3671,14 @@ export const SuratJalanView: React.FC<SuratJalanViewProps> = ({
                                           kodeItem: e.target.value.toUpperCase()
                                         })
                                       }
-                                      placeholder="OTOMATIS DARI MASTER / OPSIONAL"
+                                      placeholder="OTOMATIS / OPSIONAL"
                                       className="w-full font-mono uppercase bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-lg px-2.5 py-1.5 text-slate-800 dark:text-slate-100"
                                     />
                                   </div>
 
                                   <div className="md:col-span-2">
                                     <label className="block text-[10px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                                      Jumlah Box *
+                                      Qty (Box) *
                                     </label>
                                     <input
                                       type="number"
@@ -3409,22 +3694,51 @@ export const SuratJalanView: React.FC<SuratJalanViewProps> = ({
                                     />
                                   </div>
 
+                                  <div className="md:col-span-2">
+                                    <label className="block text-[10px] font-semibold text-slate-600 dark:text-slate-300 mb-1">
+                                      Kg/Karung {hasManualKg ? '(Nonaktif)' : '(Pengali)'}
+                                    </label>
+                                    <input
+                                      type="number"
+                                      min="0"
+                                      step="0.1"
+                                      value={row.beratPerBoxKg}
+                                      disabled={hasManualKg}
+                                      onChange={(e) =>
+                                        handleUpdateManualRow(sjIdx, rowIdx, {
+                                          beratPerBoxKg: e.target.value
+                                        })
+                                      }
+                                      className={`w-full font-mono rounded-lg px-2 py-1.5 border ${
+                                        hasManualKg
+                                          ? 'bg-slate-100 dark:bg-slate-900 border-slate-200 dark:border-slate-800 text-slate-400 line-through cursor-not-allowed'
+                                          : 'bg-white dark:bg-slate-800 border-slate-300 dark:border-slate-700 text-slate-800 dark:text-slate-100'
+                                      }`}
+                                    />
+                                  </div>
+
                                   <div className="md:col-span-2 flex items-end gap-1.5">
                                     <div className="flex-1">
-                                      <label className="block text-[10px] font-semibold text-slate-600 dark:text-slate-300 mb-1">
-                                        Kg/Box ({rowTotalKg.toLocaleString('id-ID')} Kg)
+                                      <label className="block text-[10px] font-semibold text-emerald-700 dark:text-emerald-300 mb-1">
+                                        Qty (Kg) {hasManualKg ? 'Manual' : `(${rowTotalKg.toLocaleString('id-ID')})`}
                                       </label>
                                       <input
                                         type="number"
                                         min="0"
-                                        step="0.1"
-                                        value={row.beratPerBoxKg}
+                                        step="0.01"
+                                        value={row.totalKgManual ?? ''}
                                         onChange={(e) =>
                                           handleUpdateManualRow(sjIdx, rowIdx, {
-                                            beratPerBoxKg: e.target.value
+                                            totalKgManual: e.target.value
                                           })
                                         }
-                                        className="w-full font-mono bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-lg px-2 py-1.5 text-slate-800 dark:text-slate-100"
+                                        placeholder={`Auto: ${Math.round(qtyVal * effectiveBerat * 100) / 100}`}
+                                        title="Isi manual jika Qty Kg tidak menggunakan pengali per karung/box; kosongkan untuk memakai pengali otomatis"
+                                        className={`w-full font-mono font-bold rounded-lg px-2 py-1.5 border ${
+                                          hasManualKg
+                                            ? 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-400 dark:border-emerald-700 text-emerald-800 dark:text-emerald-200'
+                                            : 'bg-white dark:bg-slate-800 border-slate-300 dark:border-slate-700 text-slate-800 dark:text-slate-100'
+                                        }`}
                                       />
                                     </div>
                                     {manualRows.length > 1 && (
@@ -3480,28 +3794,63 @@ export const SuratJalanView: React.FC<SuratJalanViewProps> = ({
                   </div>
 
                   {jumlahSuratJalan === 1 ? (
-                    <div className="space-y-1 text-xs">
-                      {perSjSummaries[0]?.itemsSummary.map((item, idx) => (
-                        <div
-                          key={idx}
-                          className="flex items-center justify-between py-1.5 px-3 bg-white dark:bg-slate-900 rounded-lg border border-slate-200 dark:border-slate-800"
-                        >
-                          <div>
-                            <span className="font-bold text-slate-900 dark:text-white mr-2">
-                              {item.namaBarang}
-                            </span>
-                            <span className="font-mono text-slate-500 text-[11px]">
-                              ({item.detailBarang})
-                            </span>
+                    <div className="space-y-1.5 text-xs">
+                      {perSjSummaries[0]?.itemsSummary.map((item, idx) => {
+                        const overrideKey = `0::${(item.kodeItem || item.namaBarang).toUpperCase()}`;
+                        const autoKg = Math.round((Number(item.qtyBox) || 0) * (Number(item.beratPerBoxKg) || 0) * 100) / 100;
+                        const hasPalletSelection = (perSjSummaries[0]?.pallets.length || 0) > 0;
+                        return (
+                          <div
+                            key={idx}
+                            className="flex flex-wrap items-center justify-between gap-2 py-1.5 px-3 bg-white dark:bg-slate-900 rounded-lg border border-slate-200 dark:border-slate-800"
+                          >
+                            <div>
+                              <span className="font-bold text-slate-900 dark:text-white mr-2">
+                                {item.namaBarang}
+                              </span>
+                              <span className="font-mono text-slate-500 text-[11px]">
+                                ({item.detailBarang})
+                              </span>
+                              {item.isManualTotalKg && (
+                                <span className="ml-2 px-1.5 py-0.5 rounded bg-emerald-100 dark:bg-emerald-950 text-emerald-700 dark:text-emerald-300 text-[10px] font-bold">
+                                  Qty Kg Manual (Pengali Nonaktif)
+                                </span>
+                              )}
+                            </div>
+                            <div className="flex flex-wrap items-center gap-3 font-mono font-semibold">
+                              <span>{item.qtyBox} Box</span>
+                              {hasPalletSelection ? (
+                                <div className="flex items-center gap-1.5">
+                                  <input
+                                    type="number"
+                                    min="0"
+                                    step="0.01"
+                                    value={manualSummaryKgOverrides[overrideKey] ?? ''}
+                                    onChange={(e) =>
+                                      setManualSummaryKgOverrides((prev) => ({
+                                        ...prev,
+                                        [overrideKey]: e.target.value
+                                      }))
+                                    }
+                                    placeholder={`Auto: ${autoKg}`}
+                                    title="Isi Qty Kg manual (kosongkan untuk menggunakan pengali per karung/box)"
+                                    className={`w-28 px-2 py-1 rounded border text-right text-xs font-bold ${
+                                      item.isManualTotalKg
+                                        ? 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-400 text-emerald-700 dark:text-emerald-300'
+                                        : 'bg-slate-50 dark:bg-slate-800 border-slate-300 dark:border-slate-700 text-emerald-600 dark:text-emerald-400'
+                                    }`}
+                                  />
+                                  <span className="text-emerald-600 dark:text-emerald-400">Kg</span>
+                                </div>
+                              ) : (
+                                <span className="text-emerald-600 dark:text-emerald-400">
+                                  {item.totalKg.toLocaleString('id-ID')} Kg
+                                </span>
+                              )}
+                            </div>
                           </div>
-                          <div className="flex items-center gap-4 font-mono font-semibold">
-                            <span>{item.qtyBox} Box</span>
-                            <span className="text-emerald-600 dark:text-emerald-400">
-                              {item.totalKg.toLocaleString('id-ID')} Kg
-                            </span>
-                          </div>
-                        </div>
-                      ))}
+                        );
+                      })}
                     </div>
                   ) : (
                     <div className="space-y-1.5 text-xs">
@@ -4525,6 +4874,219 @@ export const SuratJalanView: React.FC<SuratJalanViewProps> = ({
                 </div>
               </div>
 
+              {/* Sesuaikan List Pallet pada Surat Jalan (termasuk Oper SJA 3 / OUT yang belum masuk SJ) */}
+              {(() => {
+                const linkedSet = new Set(editingRecord.palletIds || []);
+                const qEdit = editPalletSearch.trim().toLowerCase();
+                const operCount = editCandidatePallets.filter((p) => isOperedFromSja3(p)).length;
+                const outCount = editCandidatePallets.filter(
+                  (p) => p.status === 'OUT' && !linkedSet.has(p.id)
+                ).length;
+                const filteredEditPallets = editCandidatePallets.filter((p) => {
+                  const isLinked = linkedSet.has(p.id);
+                  if (editPalletFilter === 'LINKED' && !isLinked) return false;
+                  if (editPalletFilter === 'OPER_SJA3' && !isOperedFromSja3(p)) return false;
+                  if (editPalletFilter === 'OUT' && p.status !== 'OUT' && !isLinked) return false;
+                  if (qEdit) {
+                    const hay = [
+                      p.nomorPallet,
+                      p.kodeItem,
+                      p.namaBarang,
+                      p.noBatch,
+                      p.lokasiBin,
+                      p.lokasiGudang,
+                      p.tujuanPengambilan,
+                      ...(p.operHistory || []).map((o) => `${o.dariGudang} ${o.keGudang}`)
+                    ]
+                      .filter(Boolean)
+                      .join(' ')
+                      .toLowerCase();
+                    if (!hay.includes(qEdit)) return false;
+                  }
+                  return true;
+                });
+
+                return (
+                  <div className="border border-indigo-200 dark:border-indigo-900/70 rounded-xl p-3.5 space-y-3 bg-indigo-50/40 dark:bg-indigo-950/20">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <h4 className="text-xs font-bold text-indigo-950 dark:text-indigo-100 flex items-center gap-1.5">
+                          <Layers className="w-4 h-4 text-indigo-600" />
+                          <span>Sesuaikan List Pallet (Terpasang &amp; Oper SJA 3 / Outbound Belum Masuk SJ)</span>
+                        </h4>
+                        <p className="text-[11px] text-slate-600 dark:text-slate-300 mt-0.5">
+                          Centang pallet yang dikeluarkan atau hasil Oper SJA 3 untuk dikaitkan ke Surat Jalan ini.{' '}
+                          <strong>{linkedSet.size} pallet</strong> terpilih.
+                        </p>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <label className="flex items-center gap-1.5 text-[11px] font-semibold text-slate-700 dark:text-slate-200 cursor-pointer bg-white dark:bg-slate-900 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700">
+                          <input
+                            type="checkbox"
+                            checked={editAutoSyncItems}
+                            onChange={(e) => setEditAutoSyncItems(e.target.checked)}
+                            className="rounded text-indigo-600"
+                          />
+                          <span>Auto-sesuaikan Daftar Barang</span>
+                        </label>
+                        {linkedSet.size > 0 && (
+                          <button
+                            type="button"
+                            onClick={handleApplyEditPalletsToItems}
+                            className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-[11px] font-bold transition-colors cursor-pointer"
+                            title="Terapkan ulang daftar barang di bawah sesuai pallet yang tercentang"
+                          >
+                            <RefreshCw className="w-3 h-3" />
+                            <span>Terapkan dari Pallet</span>
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    {/* Filter tabs & search */}
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="inline-flex flex-wrap items-center gap-1 p-0.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-[11px]">
+                        <button
+                          type="button"
+                          onClick={() => setEditPalletFilter('ALL')}
+                          className={`px-2 py-1 rounded-md font-semibold cursor-pointer ${
+                            editPalletFilter === 'ALL'
+                              ? 'bg-indigo-600 text-white'
+                              : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+                          }`}
+                        >
+                          Semua ({editCandidatePallets.length})
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setEditPalletFilter('OPER_SJA3')}
+                          className={`px-2 py-1 rounded-md font-semibold cursor-pointer ${
+                            editPalletFilter === 'OPER_SJA3'
+                              ? 'bg-indigo-600 text-white'
+                              : 'text-indigo-700 dark:text-indigo-300 hover:bg-indigo-50 dark:hover:bg-indigo-950/40'
+                          }`}
+                        >
+                          Oper SJA 3 ({operCount})
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setEditPalletFilter('OUT')}
+                          className={`px-2 py-1 rounded-md font-semibold cursor-pointer ${
+                            editPalletFilter === 'OUT'
+                              ? 'bg-indigo-600 text-white'
+                              : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+                          }`}
+                        >
+                          Outbound Belum SJ ({outCount})
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setEditPalletFilter('LINKED')}
+                          className={`px-2 py-1 rounded-md font-semibold cursor-pointer ${
+                            editPalletFilter === 'LINKED'
+                              ? 'bg-indigo-600 text-white'
+                              : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+                          }`}
+                        >
+                          Terpasang ({linkedSet.size})
+                        </button>
+                      </div>
+
+                      <div className="relative flex-1 min-w-[200px] max-w-xs">
+                        <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
+                        <input
+                          type="text"
+                          value={editPalletSearch}
+                          onChange={(e) => setEditPalletSearch(e.target.value)}
+                          placeholder="Cari no. pallet / barang / bin..."
+                          className="w-full text-[11px] bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-lg pl-8 pr-2.5 py-1.5 text-slate-900 dark:text-slate-100"
+                        />
+                      </div>
+                    </div>
+
+                    {filteredEditPallets.length === 0 ? (
+                      <div className="text-center py-4 bg-white/70 dark:bg-slate-900/50 rounded-lg border border-dashed border-slate-300 dark:border-slate-700 text-[11px] text-slate-500">
+                        Tidak ada pallet Oper SJA 3 / Outbound belum masuk SJ pada filter ini.
+                      </div>
+                    ) : (
+                      <div className="max-h-56 overflow-y-auto rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900">
+                        <table className="w-full text-left text-[11px] border-collapse">
+                          <thead className="bg-slate-50 dark:bg-slate-800 text-slate-600 dark:text-slate-300 font-semibold sticky top-0 border-b border-slate-200 dark:border-slate-700">
+                            <tr>
+                              <th className="py-1.5 px-2.5 w-8 text-center">Pilih</th>
+                              <th className="py-1.5 px-2.5">No. Pallet</th>
+                              <th className="py-1.5 px-2.5">Barang</th>
+                              <th className="py-1.5 px-2.5">Asal / Status Oper</th>
+                              <th className="py-1.5 px-2.5 text-right">Qty</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                            {filteredEditPallets.map((p) => {
+                              const checked = linkedSet.has(p.id);
+                              const operFromSja3 = isOperedFromSja3(p);
+                              const lastOp =
+                                p.operHistory && p.operHistory.length > 0
+                                  ? p.operHistory[p.operHistory.length - 1]
+                                  : undefined;
+                              return (
+                                <tr
+                                  key={p.id}
+                                  onClick={() => handleToggleEditPallet(p.id)}
+                                  className={`cursor-pointer transition-colors ${
+                                    checked
+                                      ? 'bg-indigo-50/80 dark:bg-indigo-950/40'
+                                      : 'hover:bg-slate-50 dark:hover:bg-slate-800/40'
+                                  }`}
+                                >
+                                  <td className="py-1.5 px-2.5 text-center" onClick={(e) => e.stopPropagation()}>
+                                    <input
+                                      type="checkbox"
+                                      checked={checked}
+                                      onChange={() => handleToggleEditPallet(p.id)}
+                                      className="rounded text-indigo-600"
+                                    />
+                                  </td>
+                                  <td className="py-1.5 px-2.5 font-mono font-bold text-slate-900 dark:text-white whitespace-nowrap">
+                                    {p.nomorPallet}
+                                    {checked && (
+                                      <span className="ml-1.5 px-1.5 py-0.5 rounded bg-emerald-100 dark:bg-emerald-950 text-emerald-700 dark:text-emerald-300 text-[9px] font-sans font-bold">
+                                        Terpilih
+                                      </span>
+                                    )}
+                                  </td>
+                                  <td className="py-1.5 px-2.5">
+                                    <div className="font-semibold text-slate-800 dark:text-slate-100">
+                                      {p.namaBarang}
+                                    </div>
+                                    <div className="text-[10px] font-mono text-slate-500">
+                                      {p.kodeItem} &bull; Batch: {p.noBatch || '-'}
+                                    </div>
+                                  </td>
+                                  <td className="py-1.5 px-2.5">
+                                    {operFromSja3 ? (
+                                      <span className="inline-block px-1.5 py-0.5 rounded bg-indigo-100 dark:bg-indigo-950 text-indigo-700 dark:text-indigo-300 font-semibold text-[10px]">
+                                        Oper SJA 3 &rarr; {lastOp?.keGudang || p.lokasiGudang || p.tujuanPengambilan || '-'} ({p.lokasiBin || 'BELUM PLOT'})
+                                      </span>
+                                    ) : (
+                                      <span className="inline-block px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 text-[10px]">
+                                        {p.status} &bull; {p.tujuanPengambilan || p.lokasiGudang || '-'} ({p.lokasiBin || '-'})
+                                      </span>
+                                    )}
+                                  </td>
+                                  <td className="py-1.5 px-2.5 text-right font-mono font-bold text-slate-900 dark:text-white whitespace-nowrap">
+                                    {p.qtyPallet} Box
+                                  </td>
+                                </tr>
+                              );
+                            })}
+                          </tbody>
+                        </table>
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
+
               {/* Daftar Barang pada Surat Jalan */}
               <div className="border border-slate-200 dark:border-slate-800 rounded-xl p-3.5 space-y-3 bg-slate-50/50 dark:bg-slate-800/30">
                 <div className="flex flex-wrap items-center justify-between gap-2">
@@ -4536,7 +5098,10 @@ export const SuratJalanView: React.FC<SuratJalanViewProps> = ({
                       Grand Total: <strong>{editingRecord.grandTotalBox} Box</strong> &bull;{' '}
                       <strong className="text-emerald-600 dark:text-emerald-400">
                         {editingRecord.grandTotalKg.toLocaleString('id-ID')} Kg
-                      </strong>
+                      </strong>{' '}
+                      <span className="text-[10px] text-slate-400">
+                        (Isi Qty Kg manual untuk menonaktifkan pengali per karung/box)
+                      </span>
                     </p>
                   </div>
                   <button
@@ -4556,6 +5121,8 @@ export const SuratJalanView: React.FC<SuratJalanViewProps> = ({
                         m.namaBarang.toLowerCase() === (item.namaBarang || '').trim().toLowerCase() ||
                         m.kodeItem.toLowerCase() === (item.kodeItem || '').trim().toLowerCase()
                     );
+                    const isManualKg = Boolean(item.isManualTotalKg);
+                    const autoKgVal = Math.round((Number(item.qtyBox) || 0) * (Number(item.beratPerBoxKg) || 0) * 100) / 100;
                     return (
                     <div
                       key={idx}
@@ -4605,7 +5172,7 @@ export const SuratJalanView: React.FC<SuratJalanViewProps> = ({
                         />
                       </div>
 
-                      <div className="sm:col-span-4">
+                      <div className="sm:col-span-2">
                         <label className="block text-[10px] font-semibold text-slate-600 dark:text-slate-300 mb-1">
                           Detail Barang
                         </label>
@@ -4638,22 +5205,59 @@ export const SuratJalanView: React.FC<SuratJalanViewProps> = ({
                         />
                       </div>
 
+                      <div className="sm:col-span-2">
+                        <label className="block text-[10px] font-semibold text-slate-600 dark:text-slate-300 mb-1">
+                          Kg/Karung {isManualKg ? '(Nonaktif)' : '(Pengali)'}
+                        </label>
+                        <input
+                          type="number"
+                          min="0"
+                          step="0.1"
+                          value={item.beratPerBoxKg}
+                          disabled={isManualKg}
+                          onChange={(e) =>
+                            handleUpdateEditItemRow(idx, {
+                              beratPerBoxKg: parseFloat(e.target.value) || 0
+                            })
+                          }
+                          className={`w-full font-mono rounded-lg px-2 py-1.5 border ${
+                            isManualKg
+                              ? 'bg-slate-100 dark:bg-slate-900 border-slate-200 dark:border-slate-800 text-slate-400 line-through cursor-not-allowed'
+                              : 'bg-slate-50 dark:bg-slate-800 border-slate-300 dark:border-slate-700'
+                          }`}
+                        />
+                      </div>
+
                       <div className="sm:col-span-2 flex items-end gap-1.5">
                         <div className="flex-1">
-                          <label className="block text-[10px] font-semibold text-slate-600 dark:text-slate-300 mb-1">
-                            Kg/Box
+                          <label className="block text-[10px] font-semibold text-emerald-700 dark:text-emerald-300 mb-1">
+                            Qty (Kg) {isManualKg ? 'Manual' : `(${autoKgVal.toLocaleString('id-ID')})`}
                           </label>
                           <input
                             type="number"
                             min="0"
-                            step="0.1"
-                            value={item.beratPerBoxKg}
-                            onChange={(e) =>
-                              handleUpdateEditItemRow(idx, {
-                                beratPerBoxKg: parseFloat(e.target.value) || 0
-                              })
-                            }
-                            className="w-full font-mono bg-slate-50 dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-lg px-2 py-1.5"
+                            step="0.01"
+                            value={isManualKg ? item.totalKg : ''}
+                            onChange={(e) => {
+                              const raw = e.target.value;
+                              if (raw.trim() === '') {
+                                handleUpdateEditItemRow(idx, {
+                                  isManualTotalKg: false
+                                });
+                              } else {
+                                handleUpdateEditItemRow(idx, {
+                                  totalKg: parseFloat(raw) || 0,
+                                  isManualTotalKg: true
+                                });
+                              }
+                            }}
+                            placeholder={`Auto: ${autoKgVal}`}
+                            title="Isi angka manual agar pengali per karung/box tidak berlaku; kosongkan untuk kembali menggunakan pengali per karung"
+                            className={`w-full font-mono font-bold rounded-lg px-2 py-1.5 border ${
+                              isManualKg
+                                ? 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-400 dark:border-emerald-700 text-emerald-800 dark:text-emerald-200'
+                                : 'bg-slate-50 dark:bg-slate-800 border-slate-300 dark:border-slate-700 text-slate-800 dark:text-slate-100'
+                            }`}
                           />
                         </div>
                         {editingRecord.itemsSummary.length > 1 && (

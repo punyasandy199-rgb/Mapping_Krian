@@ -15,6 +15,7 @@ import {
   MasterWarehouse,
   WarehouseLocationGroup,
   SuratJalanRecord,
+  PoRequestRecord,
   DEFAULT_MASTER_ITEMS,
   DEFAULT_MASTER_ROUTES,
   DEFAULT_MASTER_VENDORS,
@@ -47,6 +48,7 @@ import {
   PalletBinAllocationItem
 } from './components/SuratJalanReceiveModal';
 import { LocationPortalView } from './components/LocationPortalView';
+import { PoMonitoringView } from './components/PoMonitoringView';
 import {
   GoogleSheetsSyncView,
   SyncActivityLogItem
@@ -114,7 +116,9 @@ import {
   SheetsSyncMode,
   SheetsBridgeConfig,
   subscribeToSheetsBridgeConfig,
-  saveSheetsBridgeConfig
+  saveSheetsBridgeConfig,
+  subscribeToPoRequests,
+  savePoRequestsList
 } from './services/firebase';
 import {
   PlusCircle,
@@ -150,6 +154,7 @@ const WAREHOUSE_STORAGE_KEYS = ['wh_master_warehouses_v1'];
 const BLACKLIST_STORAGE_KEYS = ['wh_master_blacklist_v1'];
 const USER_STORAGE_KEYS = ['wh_warehouse_users_v1'];
 const SURAT_STORAGE_KEYS = ['wh_surat_jalan_records_v1', 'wh_surat_jalan_records'];
+const PO_STORAGE_KEY = 'wh_po_requests_sja3_v1';
 
 // Tracking Deleted Entity IDs to prevent deleted items from resurrecting
 const DELETED_ITEMS_KEY = 'pallettrack_deleted_master_items_v1';
@@ -392,6 +397,21 @@ function loadSavedSuratJalan(): SuratJalanRecord[] {
   return [];
 }
 
+function loadSavedPoRequests(): PoRequestRecord[] {
+  try {
+    const stored = localStorage.getItem(PO_STORAGE_KEY);
+    if (stored) {
+      const parsed = JSON.parse(stored);
+      if (Array.isArray(parsed)) {
+        return parsed.filter((p) => p && p.id && p.noPo);
+      }
+    }
+  } catch (e) {
+    console.error('Failed to load PO requests:', e);
+  }
+  return [];
+}
+
 function loadSavedRecords(): PalletRecord[] {
   try {
     for (const key of RECORD_STORAGE_KEYS) {
@@ -474,6 +494,14 @@ export default function App() {
   const [portalLocationGroup, setPortalLocationGroup] =
     useState<WarehouseLocationGroup | null>(null);
   const [activeWarehouseId, setActiveWarehouseId] = useState<string | null>(null);
+  const [isPoMonitoringStandalone, setIsPoMonitoringStandalone] = useState<boolean>(() => {
+    try {
+      const searchParams = new URLSearchParams(window.location.search);
+      return searchParams.get('po_monitoring') === '1' || searchParams.get('mode') === 'po_monitoring';
+    } catch {
+      return false;
+    }
+  });
 
   const [activeTab, setActiveTab] = useState<
     | 'input'
@@ -506,6 +534,9 @@ export default function App() {
 
   // Operational State
   const [suratJalanHistory, setSuratJalanHistory] = useState<SuratJalanRecord[]>(loadSavedSuratJalan);
+  const [poRequests, setPoRequests] = useState<PoRequestRecord[]>(loadSavedPoRequests);
+  const poRequestsRef = useRef<PoRequestRecord[]>(poRequests);
+  poRequestsRef.current = poRequests;
   const [records, setRecords] = useState<PalletRecord[]>(loadSavedRecords);
   const [currentBatch, setCurrentBatch] = useState<BatchSubmission | null>(null);
 
@@ -825,6 +856,13 @@ export default function App() {
       reconcileMasterCollection('warehouses');
     });
 
+    // 9b. Subscribe to Monitoring Permintaan PO SJA 3
+    const unsubscribePoRequests = subscribeToPoRequests((cloudPos) => {
+      if (Array.isArray(cloudPos)) {
+        setPoRequests(cloudPos);
+      }
+    });
+
     // 10. Subscribe to Shared Google Sheets Bridge Settings (for 24/7 no-login operator sync)
     const unsubscribeBridge = subscribeToSheetsBridgeConfig((cfg) => {
       if (!cfg) return;
@@ -876,6 +914,7 @@ export default function App() {
       unsubscribeUsers();
       unsubscribeSuratJalan();
       unsubscribeWarehouses();
+      unsubscribePoRequests();
       unsubscribeBridge();
     };
   }, [reconcileMasterCollection]);
@@ -909,6 +948,9 @@ export default function App() {
       }
       if (!key || key === SURAT_STORAGE_KEYS[0]) {
         setSuratJalanHistory(loadSavedSuratJalan());
+      }
+      if (!key || key === PO_STORAGE_KEY) {
+        setPoRequests(loadSavedPoRequests());
       }
       if (!key || key === ACTIVE_OPERATOR_STORAGE_KEY) {
         try {
@@ -989,6 +1031,12 @@ export default function App() {
       localStorage.setItem(SURAT_STORAGE_KEYS[0], JSON.stringify(suratJalanHistory));
     } catch (e) {}
   }, [suratJalanHistory]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(PO_STORAGE_KEY, JSON.stringify(poRequests));
+    } catch (e) {}
+  }, [poRequests]);
 
   useEffect(() => {
     try {
@@ -1970,7 +2018,9 @@ export default function App() {
 
   // Surat Jalan Save / Update Handler
   const handleSaveSuratJalan = async (newSurat: SuratJalanRecord) => {
-    const isExisting = suratJalanHistory.some((s) => s.id === newSurat.id);
+    const existingSj = suratJalanHistory.find((s) => s.id === newSurat.id);
+    const isExisting = Boolean(existingSj);
+    const prevSjPalletIds = new Set(existingSj?.palletIds || []);
     const nowIso = new Date().toISOString();
     const stampedSurat: SuratJalanRecord = {
       ...newSurat,
@@ -1988,12 +2038,22 @@ export default function App() {
     const sjDestLabel =
       stampedSurat.ruteTujuanKode || stampedSurat.ruteTujuanNama || '';
     const sjDestIsSukodono = isSukodonoDestination(sjDestLabel);
+    const sjDestCanonical = sjDestLabel ? mapGroupToCanonicalWarehouse(sjDestLabel) : '';
     const palletsToPersist: PalletRecord[] = [];
     records.forEach((r) => {
       if (linkedSet.has(r.id)) {
+        const wasAlreadyPlottedAtDest =
+          r.status === 'IN' &&
+          !isPalletPendingBinPlot(r) &&
+          (r.operHistory || []).some((op) => Boolean(op.binBaru)) &&
+          Boolean(sjDestCanonical) &&
+          mapGroupToCanonicalWarehouse(r.lokasiGudang) === sjDestCanonical;
+
         const shouldMarkForwardedOut =
-          r.status !== 'OUT' ||
-          (isSukodonoDestination(r.tujuanPengambilan) && Boolean(sjDestLabel) && !sjDestIsSukodono);
+          !wasAlreadyPlottedAtDest &&
+          (r.status !== 'OUT' ||
+            (isSukodonoDestination(r.tujuanPengambilan) && Boolean(sjDestLabel) && !sjDestIsSukodono));
+
         palletsToPersist.push({
           ...r,
           ...(shouldMarkForwardedOut
@@ -2010,9 +2070,11 @@ export default function App() {
           lastUpdateAction:
             stampedSurat.lastUpdateAction || `Surat Jalan ${stampedSurat.noSuratJalan}`
         });
-      } else if (isExisting && r.suratJalanId === stampedSurat.id && !linkedSet.has(r.id)) {
+      } else if (isExisting && (r.suratJalanId === stampedSurat.id || prevSjPalletIds.has(r.id)) && !linkedSet.has(r.id)) {
+        const isUnplotted = (r.lokasiBin || '').trim().toUpperCase() === 'BELUM PLOT';
         const cleaned: PalletRecord = {
           ...r,
+          ...(isUnplotted ? { pendingBinPlot: true } : {}),
           updatedAt: nowIso,
           lastUpdateAction: `Lepas dari SJ ${stampedSurat.noSuratJalan}`
         };
@@ -2082,6 +2144,37 @@ export default function App() {
       );
     }
     setLocalMutationVersion((v) => v + 1);
+  };
+
+  // Monitoring Permintaan PO SJA 3 Handlers
+  const handleAddPoRequest = async (record: PoRequestRecord) => {
+    const next = [record, ...poRequestsRef.current.filter((p) => p.id !== record.id)];
+    poRequestsRef.current = next;
+    setPoRequests(next);
+    try {
+      localStorage.setItem(PO_STORAGE_KEY, JSON.stringify(next));
+    } catch {}
+    await savePoRequestsList(next);
+  };
+
+  const handleUpdatePoRequest = async (updated: PoRequestRecord) => {
+    const next = poRequestsRef.current.map((p) => (p.id === updated.id ? updated : p));
+    poRequestsRef.current = next;
+    setPoRequests(next);
+    try {
+      localStorage.setItem(PO_STORAGE_KEY, JSON.stringify(next));
+    } catch {}
+    await savePoRequestsList(next);
+  };
+
+  const handleDeletePoRequest = async (id: string) => {
+    const next = poRequestsRef.current.filter((p) => p.id !== id);
+    poRequestsRef.current = next;
+    setPoRequests(next);
+    try {
+      localStorage.setItem(PO_STORAGE_KEY, JSON.stringify(next));
+    } catch {}
+    await savePoRequestsList(next);
   };
 
   const handleOpenBinDetail = (binCode: string) => {
@@ -2655,6 +2748,39 @@ export default function App() {
     );
   }
 
+  // ISOLATED STANDALONE MONITORING PO SJA 3 VIEW (Tanpa sidebar & tanpa akses menu lain)
+  if (isPoMonitoringStandalone) {
+    const isDirectPoUrl = (() => {
+      try {
+        const sp = new URLSearchParams(window.location.search);
+        return sp.get('po_monitoring') === '1' || sp.get('mode') === 'po_monitoring';
+      } catch {
+        return false;
+      }
+    })();
+
+    return (
+      <PoMonitoringView
+        poRequests={poRequests}
+        masterItems={masterItems}
+        suratJalanHistory={suratJalanHistory}
+        onAddPoRequest={handleAddPoRequest}
+        onUpdatePoRequest={handleUpdatePoRequest}
+        onDeletePoRequest={handleDeletePoRequest}
+        isCloudConnected={isCloudConnected}
+        isDarkMode={isDarkMode}
+        onToggleDarkMode={() => setIsDarkMode(!isDarkMode)}
+        onBackToPortal={
+          isDirectPoUrl
+            ? undefined
+            : () => {
+                setIsPoMonitoringStandalone(false);
+              }
+        }
+      />
+    );
+  }
+
   // PORTAL VIEW (Level 1 SJA 3 / Gd. 137 / Gd. KRIAN -> langsung masuk Lokasi Bin & pilihan gudang di atas)
   if (!activeWarehouse) {
     return (
@@ -2697,6 +2823,9 @@ export default function App() {
               setActiveWarehouseId(defaultWh.id);
               setActiveTab('surat_jalan');
             }
+          }}
+          onOpenPoMonitoring={() => {
+            setIsPoMonitoringStandalone(true);
           }}
           onOpenWarehouseManagement={() => openMasterModal('gudang')}
           records={records}

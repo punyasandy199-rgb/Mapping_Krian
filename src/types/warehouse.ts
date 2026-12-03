@@ -92,6 +92,7 @@ export interface SuratJalanItemLine {
   qtyBox: number;
   beratPerBoxKg: number;
   totalKg: number;
+  isManualTotalKg?: boolean;
   nomorPalletList?: string[];
   noBatchList?: string[];
 }
@@ -135,6 +136,28 @@ export interface SuratJalanRecord {
   createdAt: string;
   updatedAt?: string;
   lastUpdateAction?: string;
+}
+
+export const PO_SITES = ['SJA Sepanjang', 'SJA Karawang', 'SJA Semarang'] as const;
+export type PoSiteName = (typeof PO_SITES)[number];
+
+export type PoRequestStatus = 'OPEN' | 'Outstanding' | 'Completed';
+
+export interface PoRequestRecord {
+  id: string;
+  noPo: string; // e.g. 'K26001'
+  site: PoSiteName;
+  bulan: number; // 1 - 12
+  tahun: number; // e.g. 2026
+  masterItemId?: string;
+  kodeItem: string;
+  namaBarang: string;
+  qtyPermintaan: number;
+  satuan: 'Kg' | 'Box';
+  manualCompleted?: boolean;
+  catatan?: string;
+  createdAt: string;
+  updatedAt?: string;
 }
 
 export interface PalletBatchEntry {

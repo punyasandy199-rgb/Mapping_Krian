@@ -23,7 +23,8 @@ import {
   Building2,
   LayoutGrid,
   Settings2,
-  FileText
+  FileText,
+  ClipboardList
 } from 'lucide-react';
 
 interface LocationPortalViewProps {
@@ -32,6 +33,7 @@ interface LocationPortalViewProps {
   onSelectLocationGroup: (group: WarehouseLocationGroup | null) => void;
   onSelectWarehouse: (warehouse: MasterWarehouse) => void;
   onOpenSuratJalan: () => void;
+  onOpenPoMonitoring?: () => void;
   onOpenWarehouseManagement: () => void;
   records: PalletRecord[];
   totalSuratJalan: number;
@@ -69,6 +71,7 @@ export const LocationPortalView: React.FC<LocationPortalViewProps> = ({
   onSelectLocationGroup,
   onSelectWarehouse,
   onOpenSuratJalan,
+  onOpenPoMonitoring,
   onOpenWarehouseManagement,
   records,
   totalSuratJalan,
@@ -347,8 +350,8 @@ export const LocationPortalView: React.FC<LocationPortalViewProps> = ({
               })}
             </div>
 
-            {/* Akses Langsung Penerbitan Surat Jalan Manual di Bawah 3 Kotak Gudang */}
-            <div className="mt-6 sm:mt-8">
+            {/* Akses Langsung Penerbitan Surat Jalan Manual & Monitoring PO di Bawah 3 Kotak Gudang */}
+            <div className="mt-6 sm:mt-8 space-y-3">
               <button
                 type="button"
                 onClick={onOpenSuratJalan}
@@ -360,6 +363,20 @@ export const LocationPortalView: React.FC<LocationPortalViewProps> = ({
                 </h2>
                 <ArrowRight className="w-5 h-5 text-blue-600 dark:text-blue-400 group-hover:translate-x-1 transition-transform shrink-0" />
               </button>
+
+              {onOpenPoMonitoring && (
+                <button
+                  type="button"
+                  onClick={onOpenPoMonitoring}
+                  className="group w-full rounded-2xl px-6 py-4 sm:py-5 bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800/80 border border-slate-200 dark:border-slate-800 hover:border-emerald-400 dark:hover:border-emerald-600 shadow-sm hover:shadow-lg hover:-translate-y-0.5 transition-all duration-200 flex items-center justify-center gap-3 cursor-pointer focus-visible:outline-none focus-visible:ring-4 focus-visible:ring-emerald-400"
+                >
+                  <ClipboardList className="w-5 h-5 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                  <h2 className="text-lg sm:text-xl font-extrabold tracking-tight text-slate-950 dark:text-white text-center">
+                    Monitoring Permintaan PO Produk Instant Coffee SJA 3
+                  </h2>
+                  <ArrowRight className="w-5 h-5 text-emerald-600 dark:text-emerald-400 group-hover:translate-x-1 transition-transform shrink-0" />
+                </button>
+              )}
             </div>
           </div>
         ) : (

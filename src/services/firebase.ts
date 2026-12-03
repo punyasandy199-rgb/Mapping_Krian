@@ -907,6 +907,51 @@ export async function saveSheetsBridgeConfig(config: SheetsBridgeConfig): Promis
   }
 }
 
+// -------------------------------------------------------------
+// MONITORING PERMINTAAN PO PRODUK INSTANT COFFEE SJA 3
+// -------------------------------------------------------------
+const PO_REQUESTS_DOC_ID = 'po_requests_sja3_v1';
 
+export function subscribeToPoRequests(
+  onUpdate: (requests: import('../types/warehouse').PoRequestRecord[]) => void
+): () => void {
+  const ref = doc(db, APP_SETTINGS_COLLECTION, PO_REQUESTS_DOC_ID);
+  const unsubscribe = onSnapshot(
+    ref,
+    (docSnap) => {
+      if (docSnap.exists()) {
+        const data = docSnap.data() as {
+          requests?: import('../types/warehouse').PoRequestRecord[];
+        };
+        onUpdate(Array.isArray(data?.requests) ? data.requests : []);
+      } else {
+        onUpdate([]);
+      }
+    },
+    (error) => {
+      console.error('Snapshot error for po_requests_sja3_v1:', error);
+    }
+  );
+  return unsubscribe;
+}
 
-
+export async function savePoRequestsList(
+  requests: import('../types/warehouse').PoRequestRecord[]
+): Promise<void> {
+  try {
+    const ref = doc(db, APP_SETTINGS_COLLECTION, PO_REQUESTS_DOC_ID);
+    await setDoc(
+      ref,
+      sanitizeForFirestore({
+        requests,
+        updatedAt: new Date().toISOString()
+      })
+    );
+  } catch (error) {
+    handleFirestoreError(
+      error,
+      OperationType.WRITE,
+      `${APP_SETTINGS_COLLECTION}/${PO_REQUESTS_DOC_ID}`
+    );
+  }
+}

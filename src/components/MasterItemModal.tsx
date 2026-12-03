@@ -1917,9 +1917,30 @@ export const MasterItemModal: React.FC<MasterItemModalProps> = ({
                       type="text"
                       value={formKategori}
                       onChange={(e) => setFormKategori(e.target.value)}
-                      placeholder="Bahan Baku, Raw Material, Finished Goods"
+                      placeholder="Bahan Baku SJA, Bahan Baku, Raw Material, Finished Goods"
                       className="w-full bg-white border border-slate-300 rounded-xl px-3.5 py-2.5 text-xs sm:text-sm text-slate-900 focus:outline-none focus:border-blue-500"
                     />
+                    <div className="flex flex-wrap items-center gap-1.5 mt-2">
+                      <span className="text-[11px] font-semibold text-slate-500 mr-1">
+                        Pilih cepat:
+                      </span>
+                      {['Bahan Baku SJA', 'Bahan Baku', 'Finished Goods', 'Raw Material'].map(
+                        (preset) => (
+                          <button
+                            key={preset}
+                            type="button"
+                            onClick={() => setFormKategori(preset)}
+                            className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border transition-colors cursor-pointer ${
+                              formKategori.trim().toLowerCase() === preset.toLowerCase()
+                                ? 'bg-blue-600 text-white border-blue-600'
+                                : 'bg-slate-100 hover:bg-slate-200 text-slate-700 border-slate-200'
+                            }`}
+                          >
+                            {preset}
+                          </button>
+                        )
+                      )}
+                    </div>
                   </div>
                 </div>
 

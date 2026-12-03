@@ -289,11 +289,53 @@ function buildPickedRowsForRecord(
     (targetRecord.palletIds || []).includes(p.id)
   );
   if (matchedPallets.length > 0) {
+    // Jika item menggunakan Qty Kg Manual, distribusikan summaryItem.totalKg secara proporsional ke pallet terkait
+    const manualTotalsByItem = new Map<string, { remainingKg: number; remainingCount: number; totalBox: number }>();
+    targetRecord.itemsSummary.forEach((item) => {
+      if (!item.isManualTotalKg) return;
+      const key = `${(item.kodeItem || '').trim().toLowerCase()}::${(item.namaBarang || '').trim().toLowerCase()}`;
+      const groupPallets = matchedPallets.filter(
+        (p) => p.kodeItem === item.kodeItem || p.namaBarang === item.namaBarang
+      );
+      if (groupPallets.length > 0) {
+        manualTotalsByItem.set(key, {
+          remainingKg: Number(item.totalKg) || 0,
+          remainingCount: groupPallets.length,
+          totalBox: groupPallets.reduce((s, p) => s + (Number(p.qtyPallet) || 0), 0)
+        });
+      }
+    });
+
     return matchedPallets.map((p) => {
       const summaryItem = targetRecord.itemsSummary.find(
         (item) => item.kodeItem === p.kodeItem || item.namaBarang === p.namaBarang
       );
       const beratPerBox = summaryItem?.beratPerBoxKg || 30;
+      const qtyBox = Number(p.qtyPallet) || 0;
+      let beratKg = qtyBox * beratPerBox;
+
+      if (summaryItem?.isManualTotalKg) {
+        const key = `${(summaryItem.kodeItem || '').trim().toLowerCase()}::${(summaryItem.namaBarang || '').trim().toLowerCase()}`;
+        const tracker = manualTotalsByItem.get(key);
+        if (tracker) {
+          if (tracker.remainingCount <= 1) {
+            beratKg = Math.round(tracker.remainingKg * 100) / 100;
+            tracker.remainingKg = 0;
+            tracker.remainingCount = 0;
+          } else {
+            const share =
+              tracker.totalBox > 0
+                ? (Number(summaryItem.totalKg) || 0) * (qtyBox / tracker.totalBox)
+                : (Number(summaryItem.totalKg) || 0) / tracker.remainingCount;
+            beratKg = Math.round(share * 100) / 100;
+            tracker.remainingKg = Math.max(0, tracker.remainingKg - beratKg);
+            tracker.remainingCount -= 1;
+          }
+        } else {
+          beratKg = Number(summaryItem.totalKg) || beratKg;
+        }
+      }
+
       const batchEntries = getPalletBatches(p);
       const noBatch = formatPalletBatchNumbers(p);
       const rangeBox = formatPalletBoxRanges(p);
@@ -306,8 +348,8 @@ function buildPickedRowsForRecord(
         noBatch,
         rangeBox,
         batchEntries,
-        qtyBox: Number(p.qtyPallet) || 0,
-        beratKg: (Number(p.qtyPallet) || 0) * beratPerBox
+        qtyBox,
+        beratKg
       };
     });
   }
