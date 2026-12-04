@@ -86,6 +86,17 @@ function normalizeNopol(nopol?: string): string {
   return (nopol || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
 }
 
+function isExpeditionNoneVendor(vendorName?: string): boolean {
+  const v = (vendorName || '').trim().toUpperCase().replace(/\s+/g, ' ');
+  return v === 'EXPEDITION NONE' || v.includes('EXPEDITION NONE');
+}
+
+function isTulusOrGhofurDriver(driverName?: string): boolean {
+  const d = (driverName || '').trim().toUpperCase().replace(/\s+/g, ' ');
+  if (!d) return false;
+  return /\bTULUS\b/.test(d) || /\bGHOFUR\b/.test(d);
+}
+
 /**
  * Menyeragamkan format Nopol Kendaraan menjadi: [Huruf] [Angka] [Huruf]
  * - Karakter pertama wajib huruf (angka di awal diabaikan)
@@ -295,6 +306,8 @@ export const SuratJalanView: React.FC<SuratJalanViewProps> = ({
 
   const [noSpp, setNoSpp] = useState<string>('');
   const [noPo, setNoPo] = useState<string>('');
+  const autoFilledSppRef = useRef<boolean>(false);
+  const autoFilledPoRef = useRef<boolean>(false);
   const [noKontainer, setNoKontainer] = useState<string>('');
   const [noFaktur, setNoFaktur] = useState<string>('');
   const [noInvoice, setNoInvoice] = useState<string>('');
@@ -680,6 +693,43 @@ export const SuratJalanView: React.FC<SuratJalanViewProps> = ({
       setCustomVendorNama(matchedVendor.namaVendor);
     }
   }, [masterVendors]);
+
+  // Auto-isi No. SPP & No. PO dengan "X" jika Vendor "EXPEDITION NONE" dan Driver "Tulus" atau "Ghofur"
+  const activeArmadaHasTargetDriver = armadaEntries
+    .slice(0, jumlahSuratJalan)
+    .some((entry) => isTulusOrGhofurDriver(entry.namaDriver));
+  const shouldAutoFillSppPoWithX =
+    isExpeditionNoneVendor(customVendorNama) && activeArmadaHasTargetDriver;
+
+  useEffect(() => {
+    if (shouldAutoFillSppPoWithX) {
+      setNoSpp((prev) => {
+        const clean = prev.trim().toUpperCase();
+        if (!clean || clean === '-' || clean === 'X') {
+          autoFilledSppRef.current = true;
+          return 'X';
+        }
+        return prev;
+      });
+      setNoPo((prev) => {
+        const clean = prev.trim().toUpperCase();
+        if (!clean || clean === '-' || clean === 'X') {
+          autoFilledPoRef.current = true;
+          return 'X';
+        }
+        return prev;
+      });
+    } else {
+      if (autoFilledSppRef.current) {
+        autoFilledSppRef.current = false;
+        setNoSpp((prev) => (prev.trim().toUpperCase() === 'X' ? '' : prev));
+      }
+      if (autoFilledPoRef.current) {
+        autoFilledPoRef.current = false;
+        setNoPo((prev) => (prev.trim().toUpperCase() === 'X' ? '' : prev));
+      }
+    }
+  }, [shouldAutoFillSppPoWithX]);
 
   // Sinkronkan item manual yang terhubung ke Master Barang jika diedit di User Management
   useEffect(() => {
@@ -1493,6 +1543,17 @@ export const SuratJalanView: React.FC<SuratJalanViewProps> = ({
         ).toUpperCase();
         const formattedNopol = formatNopolPlate(slot.noPolisi) || slot.noPolisi.trim().toUpperCase();
 
+        const resolvedVendorName = (
+          customVendorNama ||
+          masterVendors.find((v) => v.id === selectedVendorId)?.namaVendor ||
+          'VENDOR ARMADA'
+        )
+          .trim()
+          .toUpperCase();
+        const isAutoXPair =
+          isExpeditionNoneVendor(resolvedVendorName) && isTulusOrGhofurDriver(slot.namaDriver);
+        const defaultEmptyVal = isAutoXPair ? 'X' : '-';
+
         const newRecord: SuratJalanRecord = {
           id: `sj-${Date.now()}-${i}-${Math.random().toString(36).substring(2, 6)}`,
           noSuratJalan: sjNo,
@@ -1505,8 +1566,8 @@ export const SuratJalanView: React.FC<SuratJalanViewProps> = ({
           ...(customRaw ? { tglJamCetakCustom: customRaw } : {}),
           waktuCetakFormatted: formattedWaktuCetak,
           noPolisi: formattedNopol,
-          noSpp: noSpp.trim().toUpperCase() || '-',
-          noPo: noPo.trim().toUpperCase() || '-',
+          noSpp: noSpp.trim().toUpperCase() || defaultEmptyVal,
+          noPo: noPo.trim().toUpperCase() || defaultEmptyVal,
           noKontainer: noKontainer.trim().toUpperCase() || '-',
           noFaktur: noFaktur.trim().toUpperCase() || '-',
           noInvoice: noInvoice.trim().toUpperCase() || '-',
@@ -1518,13 +1579,7 @@ export const SuratJalanView: React.FC<SuratJalanViewProps> = ({
           ruteTujuanNama: ruteTujuanObj?.namaLokasi || 'PT. SANTOS JAYA ABADI GUDANG KONVERSI 1 - SEMARANG',
           ...(ruteTujuanObj?.alamat ? { ruteTujuanAlamat: ruteTujuanObj.alamat } : {}),
           vendorId: selectedVendorId,
-          namaVendorArmada: (
-            customVendorNama ||
-            masterVendors.find((v) => v.id === selectedVendorId)?.namaVendor ||
-            'VENDOR ARMADA'
-          )
-            .trim()
-            .toUpperCase(),
+          namaVendorArmada: resolvedVendorName,
           tarif: tarif,
           ppnPersen: ppnPersen,
           tarifTotal: tarif + (tarif * ppnPersen) / 100,
@@ -1575,6 +1630,8 @@ export const SuratJalanView: React.FC<SuratJalanViewProps> = ({
           note: ''
         }
       ]);
+      autoFilledSppRef.current = false;
+      autoFilledPoRef.current = false;
       setNoSpp('');
       setNoPo('');
       setNoKontainer('');
@@ -1945,17 +2002,23 @@ export const SuratJalanView: React.FC<SuratJalanViewProps> = ({
       const formattedNopol =
         formatNopolPlate(editingRecord.noPolisi) || editingRecord.noPolisi.trim().toUpperCase();
 
+      const editVendorName = editingRecord.namaVendorArmada.trim().toUpperCase() || 'VENDOR ARMADA';
+      const editDriverName = editingRecord.namaDriver.trim().toUpperCase();
+      const isEditAutoXPair =
+        isExpeditionNoneVendor(editVendorName) && isTulusOrGhofurDriver(editDriverName);
+      const editEmptyDefault = isEditAutoXPair ? 'X' : '-';
+
       const updatedRecord: SuratJalanRecord = {
         ...editingRecord,
         noSuratJalan: formattedSjNo,
         noPolisi: formattedNopol,
-        noSpp: (editingRecord.noSpp || '').trim().toUpperCase() || '-',
-        noPo: (editingRecord.noPo || '').trim().toUpperCase() || '-',
+        noSpp: (editingRecord.noSpp || '').trim().toUpperCase() || editEmptyDefault,
+        noPo: (editingRecord.noPo || '').trim().toUpperCase() || editEmptyDefault,
         noKontainer: (editingRecord.noKontainer || '').trim().toUpperCase() || '-',
         noFaktur: (editingRecord.noFaktur || '').trim().toUpperCase() || '-',
         noInvoice: (editingRecord.noInvoice || '').trim().toUpperCase() || '-',
-        namaVendorArmada: editingRecord.namaVendorArmada.trim().toUpperCase() || 'VENDOR ARMADA',
-        namaDriver: editingRecord.namaDriver.trim().toUpperCase(),
+        namaVendorArmada: editVendorName,
+        namaDriver: editDriverName,
         noHpDriver: editingRecord.noHpDriver.trim().toUpperCase(),
         note: (editingRecord.note || '').trim().toUpperCase(),
         tarif: tarifVal,
@@ -2481,10 +2544,18 @@ export const SuratJalanView: React.FC<SuratJalanViewProps> = ({
                 <input
                   type="text"
                   value={noSpp}
-                  onChange={(e) => setNoSpp(e.target.value.toUpperCase())}
+                  onChange={(e) => {
+                    autoFilledSppRef.current = false;
+                    setNoSpp(e.target.value.toUpperCase());
+                  }}
                   placeholder="MASUKKAN NO. SPP (OPSIONAL)"
                   className="w-full font-mono uppercase bg-slate-50 dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-lg px-3 py-2 text-slate-900 dark:text-slate-100"
                 />
+                {shouldAutoFillSppPoWithX && (
+                  <span className="text-[10px] text-blue-600 dark:text-blue-400 block mt-0.5 font-medium">
+                    Otomatis &quot;X&quot; (EXPEDITION NONE · Driver Tulus/Ghofur)
+                  </span>
+                )}
               </div>
 
               {/* Row 2: No PO, No Kontainer, No Faktur, No Invoice */}
@@ -2495,10 +2566,18 @@ export const SuratJalanView: React.FC<SuratJalanViewProps> = ({
                 <input
                   type="text"
                   value={noPo}
-                  onChange={(e) => setNoPo(e.target.value.toUpperCase())}
+                  onChange={(e) => {
+                    autoFilledPoRef.current = false;
+                    setNoPo(e.target.value.toUpperCase());
+                  }}
                   placeholder="MASUKKAN NO. PO (OPSIONAL)"
                   className="w-full font-mono uppercase bg-slate-50 dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-lg px-3 py-2 text-slate-900 dark:text-slate-100"
                 />
+                {shouldAutoFillSppPoWithX && (
+                  <span className="text-[10px] text-blue-600 dark:text-blue-400 block mt-0.5 font-medium">
+                    Otomatis &quot;X&quot; (EXPEDITION NONE · Driver Tulus/Ghofur)
+                  </span>
+                )}
               </div>
 
               <div className="md:col-span-3">
@@ -4663,15 +4742,25 @@ export const SuratJalanView: React.FC<SuratJalanViewProps> = ({
                           if (!prev) return prev;
                           const shouldAutoFill =
                             hist && !prev.namaDriver.trim() && !prev.noHpDriver.trim();
+                          const nextDriver = shouldAutoFill
+                            ? (hist.latestDriver || '').toUpperCase()
+                            : prev.namaDriver;
+                          const autoX =
+                            isExpeditionNoneVendor(prev.namaVendorArmada) &&
+                            isTulusOrGhofurDriver(nextDriver);
+                          const curSpp = (prev.noSpp || '').trim();
+                          const curPo = (prev.noPo || '').trim();
                           return {
                             ...prev,
                             noPolisi: formatted,
                             ...(shouldAutoFill
                               ? {
-                                  namaDriver: (hist.latestDriver || '').toUpperCase(),
+                                  namaDriver: nextDriver,
                                   noHpDriver: (hist.latestHp || '').toUpperCase()
                                 }
-                              : {})
+                              : {}),
+                            ...(autoX && (!curSpp || curSpp === '-') ? { noSpp: 'X' } : {}),
+                            ...(autoX && (!curPo || curPo === '-') ? { noPo: 'X' } : {})
                           };
                         });
                         setOpenEditNopolDropdown(true);
@@ -4708,16 +4797,23 @@ export const SuratJalanView: React.FC<SuratJalanViewProps> = ({
                               type="button"
                               onMouseDown={(e) => {
                                 e.preventDefault();
-                                setEditingRecord((prev) =>
-                                  prev
-                                    ? {
-                                        ...prev,
-                                        noPolisi: formatNopolPlate(v.displayNopol) || v.displayNopol.toUpperCase(),
-                                        namaDriver: (v.latestDriver || prev.namaDriver || '').toUpperCase(),
-                                        noHpDriver: (v.latestHp || prev.noHpDriver || '').toUpperCase()
-                                      }
-                                    : prev
-                                );
+                                setEditingRecord((prev) => {
+                                  if (!prev) return prev;
+                                  const nextDriver = (v.latestDriver || prev.namaDriver || '').toUpperCase();
+                                  const autoX =
+                                    isExpeditionNoneVendor(prev.namaVendorArmada) &&
+                                    isTulusOrGhofurDriver(nextDriver);
+                                  const curSpp = (prev.noSpp || '').trim();
+                                  const curPo = (prev.noPo || '').trim();
+                                  return {
+                                    ...prev,
+                                    noPolisi: formatNopolPlate(v.displayNopol) || v.displayNopol.toUpperCase(),
+                                    namaDriver: nextDriver,
+                                    noHpDriver: (v.latestHp || prev.noHpDriver || '').toUpperCase(),
+                                    ...(autoX && (!curSpp || curSpp === '-') ? { noSpp: 'X' } : {}),
+                                    ...(autoX && (!curPo || curPo === '-') ? { noPo: 'X' } : {})
+                                  };
+                                });
                                 setOpenEditNopolDropdown(false);
                               }}
                               className="w-full text-left px-3 py-2 hover:bg-blue-50 dark:hover:bg-slate-800 cursor-pointer"
@@ -4749,12 +4845,20 @@ export const SuratJalanView: React.FC<SuratJalanViewProps> = ({
                   <input
                     type="text"
                     value={editingRecord.namaDriver}
-                    onChange={(e) =>
+                    onChange={(e) => {
+                      const nextDriver = e.target.value.toUpperCase();
+                      const autoX =
+                        isExpeditionNoneVendor(editingRecord.namaVendorArmada) &&
+                        isTulusOrGhofurDriver(nextDriver);
+                      const curSpp = (editingRecord.noSpp || '').trim();
+                      const curPo = (editingRecord.noPo || '').trim();
                       setEditingRecord({
                         ...editingRecord,
-                        namaDriver: e.target.value.toUpperCase()
-                      })
-                    }
+                        namaDriver: nextDriver,
+                        ...(autoX && (!curSpp || curSpp === '-') ? { noSpp: 'X' } : {}),
+                        ...(autoX && (!curPo || curPo === '-') ? { noPo: 'X' } : {})
+                      });
+                    }}
                     className="w-full uppercase bg-slate-50 dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-lg px-3 py-2"
                   />
                 </div>

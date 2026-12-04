@@ -129,7 +129,7 @@ function parseSjYearMonth(sj: SuratJalanRecord): { year: number; month: number; 
 }
 
 function parsePoSequence(noPo: string, tahun: number): number {
-  const yy = String(tahun).slice(-2);
+  const yy = String(tahun).slice(-2).padStart(2, '0');
   const match = (noPo || '').trim().toUpperCase().match(new RegExp(`^K${yy}(\\d+)$`));
   if (match?.[1]) {
     return parseInt(match[1], 10) || 0;
@@ -138,12 +138,17 @@ function parsePoSequence(noPo: string, tahun: number): number {
   return fallback ? parseInt(fallback[1], 10) || 0 : 0;
 }
 
-export function generateNextPoNumber(requests: PoRequestRecord[], tahun: number): string {
+export function generateNextPoNumber(
+  requests: PoRequestRecord[],
+  tahun: number,
+  site?: PoSiteName
+): string {
   const yy = String(tahun).slice(-2).padStart(2, '0');
   const prefix = `K${yy}`;
   let maxSeq = 0;
 
   for (const req of requests) {
+    if (site && req.site !== site) continue;
     if (req.tahun === tahun || (req.noPo || '').toUpperCase().startsWith(prefix)) {
       const seq = parsePoSequence(req.noPo, tahun);
       if (seq > maxSeq) maxSeq = seq;
@@ -151,6 +156,69 @@ export function generateNextPoNumber(requests: PoRequestRecord[], tahun: number)
   }
 
   return `${prefix}${String(maxSeq + 1).padStart(3, '0')}`;
+}
+
+export function normalizePoNumbersPerSiteAndYear(requests: PoRequestRecord[]): {
+  normalized: PoRequestRecord[];
+  changedCount: number;
+} {
+  if (!Array.isArray(requests) || requests.length === 0) {
+    return { normalized: [], changedCount: 0 };
+  }
+
+  const buckets = new Map<string, PoRequestRecord[]>();
+  for (const req of requests) {
+    const safeTahun =
+      Number.isInteger(req.tahun) && req.tahun >= 2020 && req.tahun <= 2099
+        ? req.tahun
+        : new Date(req.createdAt || Date.now()).getFullYear();
+    const key = `${req.site || 'SJA Sepanjang'}::${safeTahun}`;
+    const list = buckets.get(key) || [];
+    list.push(req);
+    buckets.set(key, list);
+  }
+
+  const assignedNoPoById = new Map<string, string>();
+  buckets.forEach((group, key) => {
+    const tahunStr = key.split('::')[1] || String(new Date().getFullYear());
+    const tahunNum = Number(tahunStr) || new Date().getFullYear();
+    const yy = String(tahunNum).slice(-2).padStart(2, '0');
+
+    const sortedOldestFirst = [...group].sort((a, b) => {
+      const timeA = Date.parse(a.createdAt || '');
+      const timeB = Date.parse(b.createdAt || '');
+      const hasTimeA = Number.isFinite(timeA);
+      const hasTimeB = Number.isFinite(timeB);
+      if (hasTimeA && hasTimeB && timeA !== timeB) {
+        return timeA - timeB;
+      }
+      const seqA = parsePoSequence(a.noPo, tahunNum);
+      const seqB = parsePoSequence(b.noPo, tahunNum);
+      if (seqA !== seqB) return seqA - seqB;
+      if (a.bulan !== b.bulan) return a.bulan - b.bulan;
+      return a.id.localeCompare(b.id);
+    });
+
+    sortedOldestFirst.forEach((req, idx) => {
+      const expectedNoPo = `K${yy}${String(idx + 1).padStart(3, '0')}`;
+      assignedNoPoById.set(req.id, expectedNoPo);
+    });
+  });
+
+  let changedCount = 0;
+  const normalized = requests.map((req) => {
+    const expectedNoPo = assignedNoPoById.get(req.id);
+    if (expectedNoPo && req.noPo !== expectedNoPo) {
+      changedCount += 1;
+      return {
+        ...req,
+        noPo: expectedNoPo
+      };
+    }
+    return req;
+  });
+
+  return { normalized, changedCount };
 }
 
 function formatNumber(val: number): string {
@@ -214,7 +282,6 @@ export const PoMonitoringView: React.FC<PoMonitoringViewProps> = ({
   const currentYear = now.getFullYear();
 
   const [selectedSite, setSelectedSite] = useState<PoSiteName>('SJA Sepanjang');
-  const [showAllSites, setShowAllSites] = useState<boolean>(false);
 
   // Form Pengisian Permintaan PO
   const [bulan, setBulan] = useState<number>(currentMonth);
@@ -231,6 +298,7 @@ export const PoMonitoringView: React.FC<PoMonitoringViewProps> = ({
   // Filter & table state
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [statusFilter, setStatusFilter] = useState<'ALL' | PoRequestStatus>('ALL');
+  const [monthFilter, setMonthFilter] = useState<string>('ALL');
   const [yearFilter, setYearFilter] = useState<string>('ALL');
   const [expandedPoId, setExpandedPoId] = useState<string | null>(null);
   const [deleteConfirmId, setDeleteConfirmId] = useState<string | null>(null);
@@ -266,8 +334,8 @@ export const PoMonitoringView: React.FC<PoMonitoringViewProps> = ({
     : activeSelectedItem?.namaBarang || '';
 
   const previewNoPo = useMemo(() => {
-    return generateNextPoNumber(poRequests, tahun);
-  }, [poRequests, tahun]);
+    return generateNextPoNumber(poRequests, tahun, selectedSite);
+  }, [poRequests, tahun, selectedSite]);
 
   // FIFO & 1-Rit Spillover Allocation Engine
   const enrichedRows = useMemo<EnrichedPoRow[]>(() => {
@@ -474,8 +542,9 @@ export const PoMonitoringView: React.FC<PoMonitoringViewProps> = ({
   const filteredRows = useMemo(() => {
     const q = normalizeText(searchQuery);
     return enrichedRows.filter((row) => {
-      if (!showAllSites && row.site !== selectedSite) return false;
+      if (row.site !== selectedSite) return false;
       if (statusFilter !== 'ALL' && row.computedStatus !== statusFilter) return false;
+      if (monthFilter !== 'ALL' && String(row.bulan) !== monthFilter) return false;
       if (yearFilter !== 'ALL' && String(row.tahun) !== yearFilter) return false;
       if (q) {
         const haystack = normalizeText(
@@ -485,19 +554,52 @@ export const PoMonitoringView: React.FC<PoMonitoringViewProps> = ({
       }
       return true;
     });
-  }, [enrichedRows, showAllSites, selectedSite, statusFilter, yearFilter, searchQuery]);
+  }, [enrichedRows, selectedSite, statusFilter, monthFilter, yearFilter, searchQuery]);
+
+  const convertPoQtyToKg = useMemo(() => {
+    const itemMapById = new Map<string, MasterItem>();
+    const itemMapByCode = new Map<string, MasterItem>();
+    const itemMapByName = new Map<string, MasterItem>();
+    for (const item of masterItems) {
+      if (item.id) itemMapById.set(item.id, item);
+      const code = normalizeCode(item.kodeItem);
+      if (code) itemMapByCode.set(code, item);
+      const name = normalizeText(item.namaBarang);
+      if (name) itemMapByName.set(name, item);
+    }
+
+    return (qty: number, row: Pick<PoRequestRecord, 'satuan' | 'masterItemId' | 'kodeItem' | 'namaBarang'>): number => {
+      if (!Number.isFinite(qty)) return 0;
+      if (row.satuan !== 'Box') return qty;
+      const matched =
+        (row.masterItemId ? itemMapById.get(row.masterItemId) : undefined) ||
+        (row.kodeItem ? itemMapByCode.get(normalizeCode(row.kodeItem)) : undefined) ||
+        itemMapByName.get(normalizeText(row.namaBarang));
+      const beratPerBox =
+        matched?.beratPerBoxKg && matched.beratPerBoxKg > 0 ? matched.beratPerBoxKg : 30;
+      return qty * beratPerBox;
+    };
+  }, [masterItems]);
 
   const summaryMetrics = useMemo(() => {
-    const scope = showAllSites
-      ? enrichedRows
-      : enrichedRows.filter((r) => r.site === selectedSite);
+    const scope = enrichedRows.filter((r) => r.site === selectedSite);
+
+    let filteredQtyPoKg = 0;
+    let filteredRealisasiKg = 0;
+    for (const row of filteredRows) {
+      filteredQtyPoKg += convertPoQtyToKg(row.qtyPermintaan, row);
+      filteredRealisasiKg += convertPoQtyToKg(row.realisasiQty, row);
+    }
+
     return {
       total: scope.length,
       open: scope.filter((r) => r.computedStatus === 'OPEN').length,
       outstanding: scope.filter((r) => r.computedStatus === 'Outstanding').length,
-      completed: scope.filter((r) => r.computedStatus === 'Completed').length
+      completed: scope.filter((r) => r.computedStatus === 'Completed').length,
+      filteredQtyPoKg: Math.round(filteredQtyPoKg * 100) / 100,
+      filteredRealisasiKg: Math.round(filteredRealisasiKg * 100) / 100
     };
-  }, [enrichedRows, showAllSites, selectedSite]);
+  }, [enrichedRows, filteredRows, selectedSite, convertPoQtyToKg]);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -531,7 +633,7 @@ export const PoMonitoringView: React.FC<PoMonitoringViewProps> = ({
         return;
       }
 
-      const noPo = generateNextPoNumber(poRequests, tahun);
+      const noPo = generateNextPoNumber(poRequests, tahun, selectedSite);
       const nowIso = new Date().toISOString();
       const record: PoRequestRecord = {
         id: `po-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
@@ -602,10 +704,19 @@ export const PoMonitoringView: React.FC<PoMonitoringViewProps> = ({
     } else {
       delete updated.catatan;
     }
+    const updatedNoPo =
+      editTahun !== editingPo.tahun
+        ? generateNextPoNumber(
+            poRequests.filter((p) => p.id !== editingPo.id),
+            editTahun,
+            editingPo.site
+          )
+        : updated.noPo;
+
     // Strip EnrichedPoRow computed fields before persisting
     const cleanRecord: PoRequestRecord = {
       id: updated.id,
-      noPo: updated.noPo,
+      noPo: updatedNoPo,
       site: updated.site,
       bulan: updated.bulan,
       tahun: updated.tahun,
@@ -640,7 +751,7 @@ export const PoMonitoringView: React.FC<PoMonitoringViewProps> = ({
                 Monitoring Permintaan PO Produk Instant Coffee SJA 3
               </h1>
               <p className="text-[11px] sm:text-xs text-slate-500 dark:text-slate-400 truncate">
-                Pengisian permintaan PO Bahan Baku SJA · Penomoran otomatis per tahun · Realisasi 1 rit FIFO
+                Pengisian permintaan PO Bahan Baku SJA · Penomoran otomatis per SJA &amp; per tahun · Realisasi 1 rit FIFO
               </p>
             </div>
           </div>
@@ -692,13 +803,13 @@ export const PoMonitoringView: React.FC<PoMonitoringViewProps> = ({
               Pilihan Site Tujuan Pengiriman
             </span>
             <h2 className="text-base sm:text-lg font-extrabold text-slate-950 dark:text-white tracking-tight">
-              {showAllSites ? 'Semua Site (SJA Sepanjang · Karawang · Semarang)' : selectedSite}
+              {selectedSite}
             </h2>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
             {PO_SITES.map((site) => {
-              const isSelected = !showAllSites && selectedSite === site;
+              const isSelected = selectedSite === site;
               const stats = siteCounts[site];
               return (
                 <button
@@ -706,7 +817,6 @@ export const PoMonitoringView: React.FC<PoMonitoringViewProps> = ({
                   type="button"
                   onClick={() => {
                     setSelectedSite(site);
-                    setShowAllSites(false);
                   }}
                   className={`px-3.5 py-2 rounded-xl text-xs font-bold border transition-all cursor-pointer flex items-center gap-2 ${
                     isSelected
@@ -727,18 +837,6 @@ export const PoMonitoringView: React.FC<PoMonitoringViewProps> = ({
                 </button>
               );
             })}
-
-            <button
-              type="button"
-              onClick={() => setShowAllSites((prev) => !prev)}
-              className={`px-3 py-2 rounded-xl text-xs font-bold border transition-all cursor-pointer ${
-                showAllSites
-                  ? 'bg-slate-900 dark:bg-white text-white dark:text-slate-900 border-slate-900 dark:border-white'
-                  : 'bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800'
-              }`}
-            >
-              Semua Site
-            </button>
           </div>
         </div>
       </div>
@@ -939,7 +1037,7 @@ export const PoMonitoringView: React.FC<PoMonitoringViewProps> = ({
           <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3">
             <div>
               <h3 className="text-sm sm:text-base font-extrabold text-slate-950 dark:text-white">
-                Daftar Monitoring Permintaan PO {showAllSites ? '(Semua Site)' : `· ${selectedSite}`}
+                Daftar Monitoring Permintaan PO · {selectedSite}
               </h3>
               <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-500 dark:text-slate-400">
                 <span>
@@ -984,6 +1082,19 @@ export const PoMonitoringView: React.FC<PoMonitoringViewProps> = ({
               </select>
 
               <select
+                value={monthFilter}
+                onChange={(e) => setMonthFilter(e.target.value)}
+                className="rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-3 py-2 text-xs font-semibold text-slate-800 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-500"
+              >
+                <option value="ALL">Semua Bulan</option>
+                {MONTH_OPTIONS.map((m) => (
+                  <option key={m.value} value={String(m.value)}>
+                    {m.label}
+                  </option>
+                ))}
+              </select>
+
+              <select
                 value={yearFilter}
                 onChange={(e) => setYearFilter(e.target.value)}
                 className="rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-3 py-2 text-xs font-mono font-semibold text-slate-800 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-500"
@@ -995,6 +1106,67 @@ export const PoMonitoringView: React.FC<PoMonitoringViewProps> = ({
                   </option>
                 ))}
               </select>
+
+              {(statusFilter !== 'ALL' ||
+                monthFilter !== 'ALL' ||
+                yearFilter !== 'ALL' ||
+                searchQuery.trim() !== '') && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setStatusFilter('ALL');
+                    setMonthFilter('ALL');
+                    setYearFilter('ALL');
+                    setSearchQuery('');
+                  }}
+                  className="px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 text-xs font-semibold text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors cursor-pointer"
+                >
+                  Reset
+                </button>
+              )}
+            </div>
+          </div>
+
+          {/* Ringkasan Total QTY Pesanan (Kg) Sesuai Filter */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div className="rounded-xl border border-blue-200/80 dark:border-blue-900/70 bg-blue-50/60 dark:bg-blue-950/30 px-4 py-3">
+              <div className="text-[11px] font-bold uppercase tracking-wider text-blue-700 dark:text-blue-300">
+                Total QTY Pesanan (Sesuai Filter)
+              </div>
+              <div className="mt-1 flex items-baseline gap-1.5">
+                <span className="text-lg sm:text-xl font-mono tabular-nums font-extrabold text-blue-700 dark:text-cyan-300">
+                  {formatNumber(summaryMetrics.filteredQtyPoKg)}
+                </span>
+                <span className="text-xs font-bold text-blue-600 dark:text-cyan-400">Kg</span>
+              </div>
+              <div className="text-[11px] text-blue-700/80 dark:text-cyan-300/80 mt-0.5 font-mono tabular-nums">
+                {selectedSite} · {filteredRows.length} PO tampil
+                {monthFilter !== 'ALL' ? ` · ${getMonthLabel(Number(monthFilter))}` : ''}
+                {yearFilter !== 'ALL' ? ` ${yearFilter}` : ''}
+              </div>
+            </div>
+
+            <div className="rounded-xl border border-emerald-200/80 dark:border-emerald-900/70 bg-emerald-50/60 dark:bg-emerald-950/30 px-4 py-3">
+              <div className="text-[11px] font-bold uppercase tracking-wider text-emerald-700 dark:text-emerald-300">
+                Realisasi &amp; Sisa (Sesuai Filter)
+              </div>
+              <div className="mt-1 flex items-baseline gap-1.5">
+                <span className="text-lg sm:text-xl font-mono tabular-nums font-extrabold text-emerald-700 dark:text-emerald-300">
+                  {formatNumber(summaryMetrics.filteredRealisasiKg)}
+                </span>
+                <span className="text-xs font-bold text-emerald-600 dark:text-emerald-400">Kg</span>
+              </div>
+              <div className="text-[11px] text-emerald-700/80 dark:text-emerald-300/80 mt-0.5 font-mono tabular-nums">
+                Sisa:{' '}
+                {formatNumber(
+                  Math.max(
+                    0,
+                    Math.round((summaryMetrics.filteredQtyPoKg - summaryMetrics.filteredRealisasiKg) * 100) /
+                      100
+                  )
+                )}{' '}
+                Kg
+              </div>
             </div>
           </div>
 
@@ -1024,7 +1196,6 @@ export const PoMonitoringView: React.FC<PoMonitoringViewProps> = ({
               <thead>
                 <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50/90 dark:bg-slate-800/60 text-[11px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
                   <th className="py-3 px-4">No PO</th>
-                  {showAllSites && <th className="py-3 px-4">Site</th>}
                   <th className="py-3 px-4">Bulan</th>
                   <th className="py-3 px-4">Nama Item</th>
                   <th className="py-3 px-4 text-right">QTY PO</th>
@@ -1062,12 +1233,6 @@ export const PoMonitoringView: React.FC<PoMonitoringViewProps> = ({
                             {row.tahun}
                           </div>
                         </td>
-
-                        {showAllSites && (
-                          <td className="py-3.5 px-4 align-top text-xs font-semibold text-slate-700 dark:text-slate-200">
-                            {row.site}
-                          </td>
-                        )}
 
                         <td className="py-3.5 px-4 align-top font-semibold text-slate-700 dark:text-slate-200 whitespace-nowrap">
                           {getMonthLabel(row.bulan)} {row.tahun}
@@ -1187,7 +1352,7 @@ export const PoMonitoringView: React.FC<PoMonitoringViewProps> = ({
 
                       {isExpanded && (
                         <tr className="bg-slate-50/80 dark:bg-slate-800/30">
-                          <td colSpan={showAllSites ? 9 : 8} className="px-4 py-3">
+                          <td colSpan={8} className="px-4 py-3">
                             {row.matchedRits.length === 0 ? (
                               <p className="text-xs text-slate-500 dark:text-slate-400">
                                 Belum ada Surat Jalan pengiriman yang masuk ke PO {row.noPo}.

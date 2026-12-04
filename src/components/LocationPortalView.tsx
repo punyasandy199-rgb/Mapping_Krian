@@ -40,6 +40,7 @@ interface LocationPortalViewProps {
   isCloudConnected: boolean;
   isDarkMode: boolean;
   onToggleDarkMode: () => void;
+  onSecretBrandTap?: () => void;
 }
 
 type MaintenanceTarget = {
@@ -77,7 +78,8 @@ export const LocationPortalView: React.FC<LocationPortalViewProps> = ({
   totalSuratJalan,
   isCloudConnected,
   isDarkMode,
-  onToggleDarkMode
+  onToggleDarkMode,
+  onSecretBrandTap
 }) => {
   const [maintenanceModal, setMaintenanceModal] = useState<MaintenanceTarget>(null);
 
@@ -147,7 +149,10 @@ export const LocationPortalView: React.FC<LocationPortalViewProps> = ({
       <header className="w-full border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0f141c] px-4 sm:px-8 py-3.5">
         <div className="max-w-6xl mx-auto flex items-center justify-between gap-4 sm:gap-8">
           {/* Zone 1: Brand Wordmark */}
-          <div className="flex items-center gap-2.5 whitespace-nowrap shrink-0">
+          <div
+            onClick={onSecretBrandTap}
+            className="flex items-center gap-2.5 whitespace-nowrap shrink-0 select-none"
+          >
             <img
               src={kapalApiLogo}
               alt="Kapal Api"

@@ -8,6 +8,7 @@ import {
   deleteDoc,
   writeBatch,
   onSnapshot,
+  getDoc,
   getDocFromServer,
   getDocs,
   query,
@@ -154,7 +155,6 @@ export function subscribeToPalletRecords(
     (error) => {
       console.error('Snapshot error for pallet_records:', error);
       if (onError) onError(error);
-      handleFirestoreError(error, OperationType.LIST, PALLET_COLLECTION);
     }
   );
 
@@ -167,12 +167,16 @@ export function subscribeToPalletRecords(
 export async function savePalletRecordsBatch(records: PalletRecord[]): Promise<void> {
   if (records.length === 0) return;
   try {
-    const batch = writeBatch(db);
-    records.forEach((record) => {
-      const ref = doc(db, PALLET_COLLECTION, record.id);
-      batch.set(ref, sanitizeForFirestore(record));
-    });
-    await batch.commit();
+    const CHUNK_SIZE = 400;
+    for (let i = 0; i < records.length; i += CHUNK_SIZE) {
+      const slice = records.slice(i, i + CHUNK_SIZE);
+      const batch = writeBatch(db);
+      slice.forEach((record) => {
+        const ref = doc(db, PALLET_COLLECTION, record.id);
+        batch.set(ref, sanitizeForFirestore(record));
+      });
+      await batch.commit();
+    }
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, PALLET_COLLECTION);
   }
@@ -286,11 +290,16 @@ export async function restorePalletsToBin(palletIds: string[]): Promise<void> {
 export async function clearAllPalletRecords(): Promise<void> {
   try {
     const snapshot = await getDocs(collection(db, PALLET_COLLECTION));
-    const batch = writeBatch(db);
-    snapshot.forEach((docSnap) => {
-      batch.delete(docSnap.ref);
-    });
-    await batch.commit();
+    const docs = snapshot.docs;
+    const CHUNK_SIZE = 400;
+    for (let i = 0; i < docs.length; i += CHUNK_SIZE) {
+      const slice = docs.slice(i, i + CHUNK_SIZE);
+      const batch = writeBatch(db);
+      slice.forEach((docSnap) => {
+        batch.delete(docSnap.ref);
+      });
+      await batch.commit();
+    }
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, PALLET_COLLECTION);
   }
@@ -318,7 +327,6 @@ export function subscribeToMasterItems(
     },
     (error) => {
       console.error('Snapshot error for master_items:', error);
-      handleFirestoreError(error, OperationType.LIST, MASTER_COLLECTION);
     }
   );
 
@@ -389,7 +397,6 @@ export function subscribeToMasterRoutes(
     },
     (error) => {
       console.error('Snapshot error for master_routes:', error);
-      handleFirestoreError(error, OperationType.LIST, ROUTES_COLLECTION);
     }
   );
 
@@ -447,7 +454,6 @@ export function subscribeToMasterVendors(
     },
     (error) => {
       console.error('Snapshot error for master_vendors:', error);
-      handleFirestoreError(error, OperationType.LIST, VENDORS_COLLECTION);
     }
   );
 
@@ -506,7 +512,6 @@ export function subscribeToSuratJalanRecords(
     },
     (error) => {
       console.error('Snapshot error for surat_jalan_records:', error);
-      handleFirestoreError(error, OperationType.LIST, SURAT_JALAN_COLLECTION);
     }
   );
 
@@ -590,7 +595,6 @@ export function subscribeToMasterTariffs(
     },
     (error) => {
       console.error('Snapshot error for master_route_tariffs:', error);
-      handleFirestoreError(error, OperationType.LIST, TARIFFS_COLLECTION);
     }
   );
   return unsubscribe;
@@ -652,7 +656,6 @@ export function subscribeToBlacklist(
     },
     (error) => {
       console.error('Snapshot error for master_blacklist:', error);
-      handleFirestoreError(error, OperationType.LIST, BLACKLIST_COLLECTION);
     }
   );
   return unsubscribe;
@@ -714,7 +717,6 @@ export function subscribeToWarehouseUsers(
     },
     (error) => {
       console.error('Snapshot error for warehouse_users:', error);
-      handleFirestoreError(error, OperationType.LIST, USERS_COLLECTION);
     }
   );
   return unsubscribe;
@@ -776,7 +778,6 @@ export function subscribeToMasterWarehouses(
     },
     (error) => {
       console.error('Snapshot error for master_warehouses:', error);
-      handleFirestoreError(error, OperationType.LIST, WAREHOUSES_COLLECTION);
     }
   );
   return unsubscribe;
@@ -955,3 +956,175 @@ export async function savePoRequestsList(
     );
   }
 }
+
+// -------------------------------------------------------------
+// HIDDEN PALLET RECOVERY SNAPSHOTS (ROLLING AUTO-SNAPSHOTS IN CLOUD)
+// -------------------------------------------------------------
+const PALLET_RECOVERY_INDEX_DOC_ID = 'pallet_recovery_index_v1';
+const MAX_CLOUD_RECOVERY_SNAPSHOTS = 6;
+const RECOVERY_CHUNK_RECORDS = 300;
+
+export interface PalletRecoverySnapshotMeta {
+  id: string;
+  savedAt: string;
+  reason: string;
+  recordCount: number;
+  chunkCount: number;
+  source: 'cloud' | 'local';
+  signature?: string;
+}
+
+export interface PalletRecoverySnapshot extends PalletRecoverySnapshotMeta {
+  records?: PalletRecord[];
+}
+
+function getRecoveryChunkDocId(snapshotId: string, chunkIndex: number): string {
+  return `pallet_recovery_snap_${snapshotId}_c${chunkIndex}`;
+}
+
+export async function savePalletRecoverySnapshotCloud(
+  records: PalletRecord[],
+  reason: string,
+  signature?: string
+): Promise<PalletRecoverySnapshotMeta | null> {
+  if (!Array.isArray(records) || records.length === 0) return null;
+  try {
+    const cleanRecords = records.filter(
+      (r) => r && r.id && !String(r.id).startsWith('demo-')
+    );
+    if (cleanRecords.length === 0) return null;
+
+    const indexRef = doc(db, APP_SETTINGS_COLLECTION, PALLET_RECOVERY_INDEX_DOC_ID);
+    let existingList: PalletRecoverySnapshotMeta[] = [];
+    try {
+      const indexSnap = await getDoc(indexRef);
+      if (indexSnap.exists()) {
+        const data = indexSnap.data() as { snapshots?: PalletRecoverySnapshotMeta[] };
+        if (Array.isArray(data?.snapshots)) {
+          existingList = data.snapshots;
+        }
+      }
+    } catch {
+      // ignore read failure and overwrite with fresh index
+    }
+
+    const latestExisting = existingList[0];
+    if (
+      latestExisting &&
+      reason === 'Simpan Terakhir' &&
+      ((signature && latestExisting.signature === signature) ||
+        (!latestExisting.signature &&
+          latestExisting.reason === reason &&
+          latestExisting.recordCount === cleanRecords.length))
+    ) {
+      return latestExisting;
+    }
+
+    const snapshotId = `${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    const savedAt = new Date().toISOString();
+    const chunkCount = Math.ceil(cleanRecords.length / RECOVERY_CHUNK_RECORDS);
+
+    for (let i = 0; i < chunkCount; i++) {
+      const slice = cleanRecords.slice(
+        i * RECOVERY_CHUNK_RECORDS,
+        (i + 1) * RECOVERY_CHUNK_RECORDS
+      );
+      const chunkRef = doc(
+        db,
+        APP_SETTINGS_COLLECTION,
+        getRecoveryChunkDocId(snapshotId, i)
+      );
+      await setDoc(
+        chunkRef,
+        sanitizeForFirestore({
+          snapshotId,
+          chunkIndex: i,
+          savedAt,
+          records: slice
+        })
+      );
+    }
+
+    const newMeta: PalletRecoverySnapshotMeta = {
+      id: snapshotId,
+      savedAt,
+      reason,
+      recordCount: cleanRecords.length,
+      chunkCount,
+      source: 'cloud',
+      signature
+    };
+
+    const nextList = [newMeta, ...existingList.filter((s) => s.id !== snapshotId)];
+    const kept = nextList.slice(0, MAX_CLOUD_RECOVERY_SNAPSHOTS);
+    const evicted = nextList.slice(MAX_CLOUD_RECOVERY_SNAPSHOTS);
+
+    await setDoc(
+      indexRef,
+      sanitizeForFirestore({
+        snapshots: kept,
+        updatedAt: savedAt
+      })
+    );
+
+    // Clean up evicted chunk docs silently
+    for (const old of evicted) {
+      const count = Math.max(1, Number(old.chunkCount) || 1);
+      for (let c = 0; c < count; c++) {
+        deleteDoc(
+          doc(db, APP_SETTINGS_COLLECTION, getRecoveryChunkDocId(old.id, c))
+        ).catch(() => {});
+      }
+    }
+
+    return newMeta;
+  } catch (error) {
+    console.warn('Failed to save cloud recovery snapshot:', error);
+    return null;
+  }
+}
+
+export async function listPalletRecoverySnapshotsCloud(): Promise<PalletRecoverySnapshotMeta[]> {
+  try {
+    const indexRef = doc(db, APP_SETTINGS_COLLECTION, PALLET_RECOVERY_INDEX_DOC_ID);
+    const snap = await getDoc(indexRef);
+    if (!snap.exists()) return [];
+    const data = snap.data() as { snapshots?: PalletRecoverySnapshotMeta[] };
+    if (!Array.isArray(data?.snapshots)) return [];
+    return data.snapshots
+      .filter((s) => s && s.id && (s.recordCount || 0) > 0)
+      .map((s) => ({ ...s, source: 'cloud' as const }))
+      .sort((a, b) => new Date(b.savedAt).getTime() - new Date(a.savedAt).getTime());
+  } catch (error) {
+    console.warn('Failed to list cloud recovery snapshots:', error);
+    return [];
+  }
+}
+
+export async function loadPalletRecoverySnapshotRecordsCloud(
+  meta: PalletRecoverySnapshotMeta
+): Promise<PalletRecord[]> {
+  try {
+    const chunkCount = Math.max(1, Number(meta.chunkCount) || 1);
+    const allRecords: PalletRecord[] = [];
+    for (let i = 0; i < chunkCount; i++) {
+      const chunkRef = doc(
+        db,
+        APP_SETTINGS_COLLECTION,
+        getRecoveryChunkDocId(meta.id, i)
+      );
+      const chunkSnap = await getDoc(chunkRef);
+      if (chunkSnap.exists()) {
+        const data = chunkSnap.data() as { records?: PalletRecord[] };
+        if (Array.isArray(data?.records)) {
+          allRecords.push(...data.records);
+        }
+      }
+    }
+    return allRecords.filter((r) => r && r.id);
+  } catch (error) {
+    console.warn('Failed to load cloud recovery snapshot records:', error);
+    return [];
+  }
+}
+

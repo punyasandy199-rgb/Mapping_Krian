@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
 import {
   PalletRecord,
   PalletQcStatus,
@@ -16,6 +16,8 @@ import {
   getWarehouseRackSlots,
   getBinMaxCapacity,
   isPalletPendingBinPlot,
+  isRecordInWarehouse,
+  isRecordInWarehouseArea,
   mapGroupToCanonicalWarehouse,
   resolveWarehouseForBin,
   resolveBinWarehouseDisplayLabel,
@@ -72,6 +74,7 @@ import {
 
 interface PalletHistoryTableProps {
   records: PalletRecord[];
+  activeWarehouse?: MasterWarehouse | null;
   masterItems?: MasterItem[];
   masterWarehouses?: MasterWarehouse[];
   masterRoutes?: MasterRoute[];
@@ -80,6 +83,7 @@ interface PalletHistoryTableProps {
   onReorderPallets?: (orderedRecords: PalletRecord[]) => Promise<void> | void;
   onDeleteRecord: (id: string) => void;
   onClearAll: () => void;
+  onClearScopedRecords?: (recordIds: string[]) => void;
   onNewInput: () => void;
   onProcessOutbound?: (palletIds: string[], destination: string, petugas?: string) => Promise<void> | void;
   onRestoreOutbound?: (palletIds: string[]) => Promise<void> | void;
@@ -96,6 +100,7 @@ function toDatetimeLocalValue(iso?: string): string {
 
 export const PalletHistoryTable: React.FC<PalletHistoryTableProps> = ({
   records,
+  activeWarehouse = null,
   masterItems = [],
   masterWarehouses = DEFAULT_MASTER_WAREHOUSES,
   masterRoutes = DEFAULT_MASTER_ROUTES,
@@ -104,13 +109,16 @@ export const PalletHistoryTable: React.FC<PalletHistoryTableProps> = ({
   onReorderPallets,
   onDeleteRecord,
   onClearAll,
+  onClearScopedRecords,
   onNewInput,
   onProcessOutbound,
   onRestoreOutbound
 }) => {
   const [searchTerm, setSearchTerm] = useState('');
   const [selectedBinFilter, setSelectedBinFilter] = useState<string>('ALL');
-  const [selectedWarehouseFilter, setSelectedWarehouseFilter] = useState<string>('ALL');
+  const [selectedWarehouseFilter, setSelectedWarehouseFilter] = useState<string>(
+    activeWarehouse?.id || 'AREA_ALL'
+  );
   const [selectedStockFilter, setSelectedStockFilter] = useState<'ALL' | 'Ada' | 'Habis'>('ALL');
   const [selectedQcStatusFilter, setSelectedQcStatusFilter] = useState<'ALL' | PalletQcStatus>('ALL');
   const [selectedPackingFilter, setSelectedPackingFilter] = useState<'ALL' | 'Packing 1' | 'Packing 2'>('ALL');
@@ -118,6 +126,13 @@ export const PalletHistoryTable: React.FC<PalletHistoryTableProps> = ({
   const [displayMode, setDisplayMode] = useState<'per_bin' | 'flat'>('per_bin');
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [activePrintRecord, setActivePrintRecord] = useState<PalletRecord | null>(null);
+
+  useEffect(() => {
+    setSelectedWarehouseFilter(activeWarehouse?.id || 'AREA_ALL');
+    setSelectedBinFilter('ALL');
+    setSelectedIds(new Set());
+    setExpandedBinCodes(new Set());
+  }, [activeWarehouse?.id]);
 
   // Per-Bin Accordion state: by default collapsed ("list per bin tidak perlu dilihatkan")
   const [expandedBinCodes, setExpandedBinCodes] = useState<Set<string>>(new Set());
@@ -560,9 +575,85 @@ export const PalletHistoryTable: React.FC<PalletHistoryTableProps> = ({
     }
   };
 
-  // Filter records
+  // Daftar gudang dalam area/lokasi aktif (mis. Gd. 137 hanya menampilkan sub-gudang Gd. 137)
+  const areaWarehouses = useMemo(() => {
+    const list = activeWarehouse
+      ? masterWarehouses.filter((w) => w.locationGroup === activeWarehouse.locationGroup)
+      : masterWarehouses;
+    return [...list].sort((a, b) =>
+      (a.namaGudang || a.kodeGudang).localeCompare(b.namaGudang || b.kodeGudang, undefined, {
+        numeric: true
+      })
+    );
+  }, [activeWarehouse, masterWarehouses]);
+
+  const targetWarehousesForFilter = useMemo(() => {
+    if (selectedWarehouseFilter !== 'AREA_ALL') {
+      const chosen = areaWarehouses.find((w) => w.id === selectedWarehouseFilter);
+      if (chosen) return [chosen];
+    }
+    if (areaWarehouses.length > 0) return areaWarehouses;
+    return activeWarehouse ? [activeWarehouse] : masterWarehouses;
+  }, [selectedWarehouseFilter, areaWarehouses, activeWarehouse, masterWarehouses]);
+
+  const scopeDisplayLabel = useMemo(() => {
+    if (selectedWarehouseFilter !== 'AREA_ALL') {
+      const chosen = areaWarehouses.find((w) => w.id === selectedWarehouseFilter);
+      if (chosen) return chosen.namaGudang;
+    }
+    if (activeWarehouse) {
+      return areaWarehouses.length > 1
+        ? `Area ${activeWarehouse.locationGroup}`
+        : activeWarehouse.namaGudang;
+    }
+    return 'Semua Gudang';
+  }, [selectedWarehouseFilter, areaWarehouses, activeWarehouse]);
+
+  // Isolasi ketat data sesuai gudang/area yang dipilih (Gd. 137 tidak bisa melihat data Gd. Krian)
+  const warehouseScopedRecords = useMemo(() => {
+    if (!activeWarehouse && selectedWarehouseFilter === 'AREA_ALL') {
+      return records;
+    }
+    if (selectedWarehouseFilter === 'AREA_ALL' && activeWarehouse) {
+      return records.filter((item) =>
+        isRecordInWarehouseArea(item, activeWarehouse.locationGroup, masterWarehouses)
+      );
+    }
+    const targetWh =
+      areaWarehouses.find((w) => w.id === selectedWarehouseFilter) || activeWarehouse;
+    if (!targetWh) return records;
+    return records.filter((item) =>
+      isRecordInWarehouse(item, targetWh, masterWarehouses)
+    );
+  }, [records, activeWarehouse, selectedWarehouseFilter, areaWarehouses, masterWarehouses]);
+
+  const binSideFilterOptions = useMemo(() => {
+    const seen = new Set<string>();
+    const options: { value: string; label: string }[] = [];
+    targetWarehousesForFilter.forEach((wh) => {
+      const cfg = getWarehouseRackSlots(wh);
+      const showWhPrefix = targetWarehousesForFilter.length > 1;
+      if (cfg.leftPrefix && !seen.has(cfg.leftPrefix)) {
+        seen.add(cfg.leftPrefix);
+        options.push({
+          value: `PREFIX:${cfg.leftPrefix}`,
+          label: `${showWhPrefix ? `${wh.namaGudang} · ` : ''}Sisi Kiri (${cfg.leftPrefix}.*)`
+        });
+      }
+      if (cfg.rightPrefix && !seen.has(cfg.rightPrefix)) {
+        seen.add(cfg.rightPrefix);
+        options.push({
+          value: `PREFIX:${cfg.rightPrefix}`,
+          label: `${showWhPrefix ? `${wh.namaGudang} · ` : ''}Sisi Kanan (${cfg.rightPrefix}.*)`
+        });
+      }
+    });
+    return options;
+  }, [targetWarehousesForFilter]);
+
+  // Filter records inside active warehouse/area scope
   const filteredRecords = useMemo(() => {
-    return records.filter((item) => {
+    return warehouseScopedRecords.filter((item) => {
       const q = searchTerm.toLowerCase();
       const whLoc = resolvePalletWarehouseLocation(item, masterWarehouses);
       const linkedSj = findLinkedSj(item);
@@ -594,20 +685,21 @@ export const PalletHistoryTable: React.FC<PalletHistoryTableProps> = ({
               deriveAsalPacking(b.noBatch).toLowerCase().includes(q)
           ));
 
-      // Filter by Bin or Zone
+      // Filter by Bin or Side Prefix
+      const upperBin = (item.lokasiBin || '').trim().toUpperCase();
+      const binPrefix = upperBin.split(/[.\s-]+/)[0];
       let matchBin = true;
       if (selectedBinFilter === 'ALL') {
         matchBin = true;
-      } else if (selectedBinFilter === '5A') {
-        matchBin = item.lokasiBin.toUpperCase().startsWith('5A');
-      } else if (selectedBinFilter === '5B') {
-        matchBin = item.lokasiBin.toUpperCase().startsWith('5B');
+      } else if (selectedBinFilter.startsWith('PREFIX:')) {
+        const targetPrefix = selectedBinFilter.slice('PREFIX:'.length).toUpperCase();
+        matchBin = binPrefix === targetPrefix;
+      } else if (selectedBinFilter === '5A' || selectedBinFilter === '5B') {
+        matchBin = upperBin.startsWith(selectedBinFilter);
       } else {
-        matchBin = item.lokasiBin.toUpperCase() === selectedBinFilter.toUpperCase();
+        matchBin = upperBin === selectedBinFilter.toUpperCase();
       }
 
-      const matchWh =
-        selectedWarehouseFilter === 'ALL' || whLoc === selectedWarehouseFilter;
       const matchStock =
         selectedStockFilter === 'ALL' || stockStatus === selectedStockFilter;
       const matchQc =
@@ -639,13 +731,12 @@ export const PalletHistoryTable: React.FC<PalletHistoryTableProps> = ({
           ? isPalletPendingBinPlot(item)
           : isPendingSj;
 
-      return matchSearch && matchBin && matchWh && matchStock && matchQc && matchPacking && matchOper;
+      return matchSearch && matchBin && matchStock && matchQc && matchPacking && matchOper;
     });
   }, [
-    records,
+    warehouseScopedRecords,
     searchTerm,
     selectedBinFilter,
-    selectedWarehouseFilter,
     selectedStockFilter,
     selectedQcStatusFilter,
     selectedPackingFilter,
@@ -655,7 +746,7 @@ export const PalletHistoryTable: React.FC<PalletHistoryTableProps> = ({
   ]);
 
   const operSja3Count = useMemo(() => {
-    return records.filter((item) => {
+    return warehouseScopedRecords.filter((item) => {
       const whLoc = resolvePalletWarehouseLocation(item, masterWarehouses);
       return (
         (item.operHistory || []).some((op) => isSukodonoDestination(op.dariGudang)) ||
@@ -667,7 +758,7 @@ export const PalletHistoryTable: React.FC<PalletHistoryTableProps> = ({
         (item.status === 'OUT' && whLoc === 'SJA 3 (SJA Sukodono)')
       );
     }).length;
-  }, [records, masterWarehouses]);
+  }, [warehouseScopedRecords, masterWarehouses]);
 
   // Group filtered records by Bin (Auto-aggregating per Bin when new pallets are added)
   const groupedBins = useMemo(() => {
@@ -698,26 +789,28 @@ export const PalletHistoryTable: React.FC<PalletHistoryTableProps> = ({
       });
   }, [filteredRecords]);
 
-  // Dynamic available bins in dropdown across all active warehouses
+  // Dynamic available bins in dropdown strictly within active warehouse/area
   const allAvailableBins = useMemo(() => {
-    const activeBins = Array.from(new Set(records.map((r) => (r.lokasiBin || '').toUpperCase()).filter(Boolean)));
-    const configuredSlots = masterWarehouses.flatMap((w) => getWarehouseRackSlots(w).allSlots);
+    const activeBins = Array.from(
+      new Set(warehouseScopedRecords.map((r) => (r.lokasiBin || '').toUpperCase()).filter(Boolean))
+    );
+    const configuredSlots = targetWarehousesForFilter.flatMap((w) => getWarehouseRackSlots(w).allSlots);
     const set = new Set([...configuredSlots, ...activeBins]);
     return Array.from(set).sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
-  }, [records, masterWarehouses]);
+  }, [warehouseScopedRecords, targetWarehousesForFilter]);
 
-  // Statistics
+  // Statistics strictly within active warehouse/area
   const totalQty = useMemo(() => {
-    return records.reduce((sum, r) => sum + (Number(r.qtyPallet) || 0), 0);
-  }, [records]);
+    return warehouseScopedRecords.reduce((sum, r) => sum + (Number(r.qtyPallet) || 0), 0);
+  }, [warehouseScopedRecords]);
 
   const uniqueBins = useMemo(() => {
-    return new Set(records.map((r) => r.lokasiBin)).size;
-  }, [records]);
+    return new Set(warehouseScopedRecords.map((r) => r.lokasiBin)).size;
+  }, [warehouseScopedRecords]);
 
   const uniquePallets = useMemo(() => {
-    return new Set(records.map((r) => r.nomorPallet || r.id)).size;
-  }, [records]);
+    return new Set(warehouseScopedRecords.map((r) => r.nomorPallet || r.id)).size;
+  }, [warehouseScopedRecords]);
 
   // Selection handlers
   const handleToggleSelect = (id: string) => {
@@ -743,7 +836,7 @@ export const PalletHistoryTable: React.FC<PalletHistoryTableProps> = ({
   const handleExportFiltered = () => {
     const dataToExport =
       selectedIds.size > 0
-        ? records.filter((r) => selectedIds.has(r.id))
+        ? warehouseScopedRecords.filter((r) => selectedIds.has(r.id))
         : filteredRecords;
     exportPalletsToCsv(dataToExport, 'riwayat_pallet_inbound');
   };
@@ -768,7 +861,7 @@ export const PalletHistoryTable: React.FC<PalletHistoryTableProps> = ({
   };
 
   const handleQuickDownloadSelectedPdf = async () => {
-    const selectedRecords = records.filter((r) => selectedIds.has(r.id));
+    const selectedRecords = warehouseScopedRecords.filter((r) => selectedIds.has(r.id));
     if (selectedRecords.length === 0) return;
     try {
       setIsExportingPdf(true);
@@ -782,7 +875,10 @@ export const PalletHistoryTable: React.FC<PalletHistoryTableProps> = ({
   };
 
   const handleDownloadA4Report = async () => {
-    const target = selectedIds.size > 0 ? records.filter((r) => selectedIds.has(r.id)) : filteredRecords;
+    const target =
+      selectedIds.size > 0
+        ? warehouseScopedRecords.filter((r) => selectedIds.has(r.id))
+        : filteredRecords;
     if (target.length === 0) return;
     try {
       setIsExportingPdf(true);
@@ -800,7 +896,7 @@ export const PalletHistoryTable: React.FC<PalletHistoryTableProps> = ({
   };
 
   const handlePrintSelected = () => {
-    const selectedRecords = records.filter((r) => selectedIds.has(r.id));
+    const selectedRecords = warehouseScopedRecords.filter((r) => selectedIds.has(r.id));
     if (selectedRecords.length === 0) return;
     handleOpenPrintModal(selectedRecords);
   };
@@ -884,7 +980,7 @@ export const PalletHistoryTable: React.FC<PalletHistoryTableProps> = ({
               <Barcode className="w-3.5 h-3.5 text-purple-600" /> Barcode Diterbitkan
             </div>
             <div className="text-2xl font-bold font-mono tabular-nums text-slate-900 dark:text-white mt-1">
-              {records.length} <span className="text-xs font-normal text-slate-500">Item</span>
+              {warehouseScopedRecords.length} <span className="text-xs font-normal text-slate-500">Item</span>
             </div>
           </div>
 
@@ -922,7 +1018,7 @@ export const PalletHistoryTable: React.FC<PalletHistoryTableProps> = ({
               />
             </div>
 
-            {/* Filter Per Bin Specific */}
+            {/* Filter Per Bin Specific (Mengikuti Gudang / Area Aktif) */}
             <div className="flex items-center gap-1.5">
               <Filter className="w-3.5 h-3.5 text-slate-400" />
               <select
@@ -930,12 +1026,17 @@ export const PalletHistoryTable: React.FC<PalletHistoryTableProps> = ({
                 onChange={(e) => setSelectedBinFilter(e.target.value)}
                 className="text-xs font-semibold bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg px-2.5 py-2 text-slate-800 dark:text-slate-200 focus:outline-none"
               >
-                <option value="ALL">Semua Bin</option>
-                <optgroup label="Kelompok Sisi">
-                  <option value="5A">Sisi A (5A.*)</option>
-                  <option value="5B">Sisi B (5B.*)</option>
-                </optgroup>
-                <optgroup label="Pilih Per Bin Saja">
+                <option value="ALL">Semua Bin ({scopeDisplayLabel})</option>
+                {binSideFilterOptions.length > 0 && (
+                  <optgroup label="Kelompok Sisi">
+                    {binSideFilterOptions.map((opt) => (
+                      <option key={opt.value} value={opt.value}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </optgroup>
+                )}
+                <optgroup label={`Bin ${scopeDisplayLabel}`}>
                   {allAvailableBins.map((bin) => (
                     <option key={bin} value={bin}>
                       Bin {bin}
@@ -945,17 +1046,29 @@ export const PalletHistoryTable: React.FC<PalletHistoryTableProps> = ({
               </select>
             </div>
 
-            {/* Filter Lokasi Gudang */}
+            {/* Filter Sub-Gudang dalam Area Aktif (Gd. 137 tidak bisa lihat/pilih Gd Krian) */}
             <select
               value={selectedWarehouseFilter}
-              onChange={(e) => setSelectedWarehouseFilter(e.target.value)}
+              onChange={(e) => {
+                setSelectedWarehouseFilter(e.target.value);
+                setSelectedBinFilter('ALL');
+                setSelectedIds(new Set());
+              }}
               className="text-xs font-semibold bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg px-2.5 py-2 text-slate-800 dark:text-slate-200 focus:outline-none"
-              title="Filter berdasarkan Lokasi Gudang"
+              title={
+                activeWarehouse
+                  ? `Filter gudang khusus area ${activeWarehouse.locationGroup}`
+                  : 'Filter berdasarkan Lokasi Gudang'
+              }
             >
-              <option value="ALL">Semua Lokasi Gudang</option>
-              {CANONICAL_WAREHOUSE_LOCATIONS.map((whName) => (
-                <option key={whName} value={whName}>
-                  {whName}
+              {areaWarehouses.length > 1 && (
+                <option value="AREA_ALL">
+                  Semua Gudang ({activeWarehouse?.locationGroup || 'Area Aktif'})
+                </option>
+              )}
+              {areaWarehouses.map((wh) => (
+                <option key={wh.id} value={wh.id}>
+                  {wh.namaGudang} ({wh.locationGroup})
                 </option>
               ))}
             </select>
@@ -1137,16 +1250,18 @@ export const PalletHistoryTable: React.FC<PalletHistoryTableProps> = ({
               <span>Ekspor Excel</span>
             </button>
 
-            {records.length > 0 && (
+            {warehouseScopedRecords.length > 0 && (
               <button
                 type="button"
                 onClick={() => {
-                  if (window.confirm('Yakin ingin mengosongkan semua riwayat pallet tersimpan?')) {
+                  if (onClearScopedRecords) {
+                    onClearScopedRecords(warehouseScopedRecords.map((r) => r.id));
+                  } else if (!activeWarehouse) {
                     onClearAll();
                   }
                 }}
                 className="p-2 text-slate-400 hover:text-red-600 hover:bg-red-50 dark:hover:bg-red-950/40 rounded-lg transition-colors"
-                title="Kosongkan riwayat"
+                title={`Kosongkan riwayat ${scopeDisplayLabel}`}
               >
                 <Trash2 className="w-4 h-4" />
               </button>
@@ -1159,14 +1274,14 @@ export const PalletHistoryTable: React.FC<PalletHistoryTableProps> = ({
           <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 p-12 text-center">
             <Barcode className="w-12 h-12 text-slate-300 dark:text-slate-700 mx-auto mb-3" />
             <h3 className="text-base font-bold text-slate-800 dark:text-slate-200">
-              {selectedBinFilter !== 'ALL'
+              {selectedBinFilter !== 'ALL' && !selectedBinFilter.startsWith('PREFIX:')
                 ? `Belum ada muatan di Bin ${selectedBinFilter}`
-                : 'Belum ada data pallet tersimpan'}
+                : `Belum ada data pallet di ${scopeDisplayLabel}`}
             </h3>
             <p className="text-xs text-slate-500 max-w-sm mx-auto mt-1 mb-4">
-              {selectedBinFilter !== 'ALL'
+              {selectedBinFilter !== 'ALL' && !selectedBinFilter.startsWith('PREFIX:')
                 ? `Bin ${selectedBinFilter} masih kosong. Silakan input pallet dan alokasikan ke bin ini.`
-                : 'Silakan input nomor pallet, lokasi Bin (cth: 5A.1), dan data barang untuk menerbitkan barcode pertama.'}
+                : `Belum ada riwayat pallet yang tercatat pada area ${scopeDisplayLabel}. Silakan input pallet baru atau periksa filter aktif.`}
             </p>
             <button
               type="button"
@@ -1184,7 +1299,8 @@ export const PalletHistoryTable: React.FC<PalletHistoryTableProps> = ({
             {/* Quick Helper Bar */}
             <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400 px-1">
               <span>
-                Menampilkan <strong>{groupedBins.length}</strong> Bin di Gudang 5 · Klik tombol ikon{' '}
+                Menampilkan <strong>{groupedBins.length}</strong> Bin di{' '}
+                <strong>{scopeDisplayLabel}</strong> · Klik tombol ikon{' '}
                 <strong>mata</strong> untuk melihat rincian muatan tiap bin.
               </span>
               <button
@@ -3071,7 +3187,7 @@ export const PalletHistoryTable: React.FC<PalletHistoryTableProps> = ({
           </div>
         ) : (
           <div>
-            {records
+            {warehouseScopedRecords
               .filter((r) => selectedIds.has(r.id))
               .map((item, idx, arr) => (
                 <div

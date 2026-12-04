@@ -7,6 +7,8 @@ import {
 import { auth } from './firebase';
 import {
   PalletRecord,
+  PalletBatchEntry,
+  WarehouseTransferEntry,
   PalletQcStatus,
   SuratJalanRecord,
   MasterItem,
@@ -1568,6 +1570,316 @@ function findColIdx(headers: string[], candidates: string[], fallbackIndex: numb
   return fallbackIndex;
 }
 
+function parseDateTimeIdToIso(raw?: string): string | undefined {
+  const trimmed = (raw || '').trim();
+  if (!trimmed || trimmed === '-') return undefined;
+
+  // Format: dd/MM/yyyy HH:mm or dd/MM/yyyy HH:mm:ss or dd/MM/yyyy
+  const idMatch = trimmed.match(
+    /^(\d{1,2})[/-](\d{1,2})[/-](\d{4})(?:[\sT]+(\d{1,2}):(\d{2})(?::(\d{2}))?)?/
+  );
+  if (idMatch) {
+    const day = Number(idMatch[1]);
+    const month = Number(idMatch[2]);
+    const year = Number(idMatch[3]);
+    const hour = idMatch[4] ? Number(idMatch[4]) : 0;
+    const minute = idMatch[5] ? Number(idMatch[5]) : 0;
+    const second = idMatch[6] ? Number(idMatch[6]) : 0;
+    const d = new Date(year, month - 1, day, hour, minute, second);
+    if (!Number.isNaN(d.getTime())) {
+      return d.toISOString();
+    }
+  }
+
+  const parsed = new Date(trimmed);
+  if (!Number.isNaN(parsed.getTime())) {
+    return parsed.toISOString();
+  }
+  return undefined;
+}
+
+function parseOperEntryFromSheet(opText: string, opDate: string): WarehouseTransferEntry | null {
+  const clean = (opText || '').trim();
+  if (!clean || clean === '-') return null;
+  const parts = clean.split(/→|->|=>/);
+  if (parts.length < 2) return null;
+  const dariGudang = parts[0].trim();
+  let kePart = parts.slice(1).join('→').trim();
+  let binBaru: string | undefined;
+  const binMatch = kePart.match(/\(Bin\s+([^)]+)\)\s*$/i);
+  if (binMatch) {
+    binBaru = binMatch[1].trim().toUpperCase();
+    kePart = kePart.slice(0, binMatch.index).trim();
+  }
+  if (!dariGudang || !kePart) return null;
+  return {
+    dariGudang,
+    keGudang: kePart,
+    tanggalOper: parseDateTimeIdToIso(opDate) || new Date().toISOString(),
+    ...(binBaru ? { binBaru } : {})
+  };
+}
+
+/**
+ * Parse CSV / TSV / semicolon-delimited text into a 2D string matrix (RFC-4180 aware).
+ */
+export function parseCsvToMatrix(csvText: string): string[][] {
+  const cleaned = (csvText || '').replace(/^\uFEFF/, '');
+  if (!cleaned.trim()) return [];
+
+  // Detect delimiter from first non-empty line
+  const firstLine = cleaned.split(/\r?\n/).find((l) => l.trim().length > 0) || '';
+  const commaCount = (firstLine.match(/,/g) || []).length;
+  const semiCount = (firstLine.match(/;/g) || []).length;
+  const tabCount = (firstLine.match(/\t/g) || []).length;
+  const delimiter =
+    tabCount >= commaCount && tabCount >= semiCount && tabCount > 0
+      ? '\t'
+      : semiCount > commaCount
+      ? ';'
+      : ',';
+
+  const rows: string[][] = [];
+  let row: string[] = [];
+  let field = '';
+  let inQuotes = false;
+
+  for (let i = 0; i < cleaned.length; i++) {
+    const ch = cleaned[i];
+    if (inQuotes) {
+      if (ch === '"') {
+        if (cleaned[i + 1] === '"') {
+          field += '"';
+          i += 1;
+        } else {
+          inQuotes = false;
+        }
+      } else {
+        field += ch;
+      }
+    } else if (ch === '"') {
+      inQuotes = true;
+    } else if (ch === delimiter) {
+      row.push(field);
+      field = '';
+    } else if (ch === '\r') {
+      if (cleaned[i + 1] === '\n') i += 1;
+      row.push(field);
+      rows.push(row);
+      row = [];
+      field = '';
+    } else if (ch === '\n') {
+      row.push(field);
+      rows.push(row);
+      row = [];
+      field = '';
+    } else {
+      field += ch;
+    }
+  }
+
+  if (field.length > 0 || row.length > 0) {
+    row.push(field);
+    rows.push(row);
+  }
+
+  return rows.filter((r) => r.some((cell) => String(cell || '').trim() !== ''));
+}
+
+/**
+ * Losslessly reconstruct PalletRecord[] from Google Sheets "Data GBJ" matrix (or CSV export).
+ * Automatically merges multi-batch rows sharing the same ID Sistem / Kode Barcode.
+ */
+export function parsePalletRecordsFromSheetValues(
+  sheetValues: string[][],
+  suratJalanHistory: SuratJalanRecord[] = []
+): PalletRecord[] {
+  if (!Array.isArray(sheetValues) || sheetValues.length === 0) return [];
+
+  const firstRow = sheetValues[0] || [];
+  const looksLikeHeader = firstRow.some((cell) =>
+    ['id sistem', 'no. pallet', 'nomor pallet', 'nama barang', 'lokasi bin'].some((k) =>
+      String(cell || '').toLowerCase().includes(k)
+    )
+  );
+
+  const headerRow = looksLikeHeader ? firstRow : getPalletSheetHeaders(false);
+  const dataRows = looksLikeHeader ? sheetValues.slice(1) : sheetValues;
+
+  const nonEmptyRows = dataRows
+    .map((row, idx) => ({ row, rowNumber: (looksLikeHeader ? 2 : 1) + idx }))
+    .filter(({ row }) => row.some((c) => String(c || '').trim() !== ''));
+
+  if (nonEmptyRows.length === 0) return [];
+
+  const idxId = findColIdx(headerRow, ['id sistem', 'id'], 0);
+  const idxStatusInOutExplicit = findColIdx(headerRow, ['status in/out', 'status rak'], -1);
+  const idxStatusInOut =
+    idxStatusInOutExplicit >= 0
+      ? idxStatusInOutExplicit
+      : findColIdx(headerRow, ['status'], 1);
+  const idxStatusQc =
+    idxStatusInOutExplicit >= 0
+      ? findColIdx(headerRow, ['status'], -1)
+      : findColIdx(headerRow, ['status qc', 'status pallet'], -1);
+  const idxPallet = findColIdx(headerRow, ['no. pallet', 'nomor pallet', 'pallet'], 5);
+  const idxBarcode = findColIdx(headerRow, ['kode barcode', 'barcode'], 6);
+  const idxKode = findColIdx(headerRow, ['kode item', 'kode barang'], 7);
+  const idxNama = findColIdx(headerRow, ['nama barang', 'item'], 8);
+  const idxQty = findColIdx(headerRow, ['qty (box)', 'qty', 'jumlah'], 9);
+  const idxUnit = findColIdx(headerRow, ['satuan', 'unit'], 10);
+  const idxBatch = findColIdx(headerRow, ['no. batch', 'batch'], 11);
+  const idxBoxAwal = findColIdx(headerRow, ['box awal'], 12);
+  const idxBoxAkhir = findColIdx(headerRow, ['box akhir'], 13);
+  const idxBin = findColIdx(headerRow, ['lokasi bin', 'bin'], 14);
+  const idxLokasiGudang = findColIdx(headerRow, ['lokasi gudang'], -1);
+  const idxGudangAsal = findColIdx(headerRow, ['gudang asal'], -1);
+  const idxOp1 = findColIdx(headerRow, ['oper gudang 1'], -1);
+  const idxOp1Date = findColIdx(headerRow, ['tgl oper gudang 1'], -1);
+  const idxOp2 = findColIdx(headerRow, ['oper gudang 2'], -1);
+  const idxOp2Date = findColIdx(headerRow, ['tgl oper gudang 2'], -1);
+  const idxKet = findColIdx(headerRow, ['keterangan / problem', 'keterangan', 'catatan', 'problem'], -1);
+  const idxSubmitted = findColIdx(headerRow, ['tanggal input', 'tgl input'], -1);
+  const idxUpdated = findColIdx(headerRow, ['terakhir update', 'updated'], -1);
+  const idxLastAction = findColIdx(headerRow, ['aksi update terakhir'], -1);
+  const idxTujuan = findColIdx(headerRow, ['tujuan pengambilan'], -1);
+  const idxTglAmbil = findColIdx(headerRow, ['tanggal pengambilan'], -1);
+  const idxPetugas = findColIdx(headerRow, ['petugas pengambilan'], -1);
+  const idxSj = findColIdx(headerRow, ['no. surat jalan', 'surat jalan'], -1);
+
+  const sjByNo = new Map<string, SuratJalanRecord>();
+  const sjByPalletId = new Map<string, SuratJalanRecord>();
+  suratJalanHistory.forEach((sj) => {
+    if (sj.noSuratJalan) sjByNo.set(normVal(sj.noSuratJalan), sj);
+    (sj.palletIds || []).forEach((pid) => {
+      if (pid) sjByPalletId.set(pid, sj);
+    });
+  });
+
+  const grouped = new Map<string, PalletRecord>();
+  const batchAccumulator = new Map<string, PalletBatchEntry[]>();
+
+  nonEmptyRows.forEach(({ row, rowNumber }) => {
+    const get = (idx: number) => (idx >= 0 ? String(row[idx] ?? '').trim() : '');
+    const sId = get(idxId);
+    const sPallet = get(idxPallet);
+    const sBarcode = get(idxBarcode);
+    const sKode = get(idxKode);
+    const sNama = get(idxNama);
+
+    // Skip rows that have neither pallet number, barcode, ID, nor item name
+    if (!sId && !sPallet && !sBarcode && !sNama) return;
+
+    const sStatus: 'IN' | 'OUT' = normVal(get(idxStatusInOut)) === 'OUT' ? 'OUT' : 'IN';
+    const sStatusQcRaw = get(idxStatusQc).toUpperCase();
+    const parsedQc: PalletQcStatus =
+      sStatusQcRaw === 'BO' || sStatusQcRaw === 'HOLD' ? sStatusQcRaw : 'OK';
+    const sQty = Number(String(get(idxQty)).replace(/[^\d.-]/g, '')) || 0;
+    const sUnit = get(idxUnit) || 'Box';
+    const sBatch = get(idxBatch);
+    const sBoxAwal = get(idxBoxAwal);
+    const sBoxAkhir = get(idxBoxAkhir);
+    const sBinRaw = get(idxBin).toUpperCase();
+    const sBin = sBinRaw || '5A.1';
+    const sLokasiGudang = get(idxLokasiGudang);
+    const sGudangAsal = get(idxGudangAsal);
+    const sKet = get(idxKet);
+    const sSubmitted = parseDateTimeIdToIso(get(idxSubmitted));
+    const sUpdated = parseDateTimeIdToIso(get(idxUpdated));
+    const sLastAction = get(idxLastAction);
+    const sTujuan = get(idxTujuan);
+    const sTglAmbil = parseDateTimeIdToIso(get(idxTglAmbil));
+    const sPetugas = get(idxPetugas);
+    const sSj = get(idxSj);
+
+    const groupKey =
+      sId ||
+      (sBarcode && sBarcode !== '-' ? `BC:${normVal(sBarcode)}` : '') ||
+      `ROW:${rowNumber}`;
+
+    const batchEntry: PalletBatchEntry = {
+      noBatch: sBatch && sBatch !== '-' ? sBatch : '-',
+      boxAwal: sBoxAwal && sBoxAwal !== '-' ? sBoxAwal : '',
+      boxAkhir: sBoxAkhir && sBoxAkhir !== '-' ? sBoxAkhir : '',
+      qtyBox: sQty
+    };
+
+    const existing = grouped.get(groupKey);
+    if (existing) {
+      const list = batchAccumulator.get(groupKey) || [];
+      list.push(batchEntry);
+      batchAccumulator.set(groupKey, list);
+      existing.qtyPallet = Math.round(((Number(existing.qtyPallet) || 0) + sQty) * 100) / 100;
+      existing.batches = list;
+      return;
+    }
+
+    const nowIso = new Date().toISOString();
+    const recordId = sId || `plt-gs-${Date.now()}-${rowNumber}`;
+    const linkedSj =
+      sjByPalletId.get(recordId) || (sSj && sSj !== '-' ? sjByNo.get(normVal(sSj)) : undefined);
+
+    const operList: WarehouseTransferEntry[] = [];
+    const op1 = parseOperEntryFromSheet(get(idxOp1), get(idxOp1Date));
+    if (op1) operList.push(op1);
+    const op2 = parseOperEntryFromSheet(get(idxOp2), get(idxOp2Date));
+    if (op2) operList.push(op2);
+
+    const isPendingPlot =
+      sBin === 'BELUM PLOT' || sBin === 'PENDING' || sBin === '-';
+
+    const rec: PalletRecord = {
+      id: recordId,
+      nomorPallet: (sPallet && sPallet !== '-' ? sPallet : `PLT-${rowNumber}`).toUpperCase(),
+      barcodeNumber:
+        sBarcode && sBarcode !== '-'
+          ? sBarcode
+          : `PLT-GS-${Date.now().toString().slice(-6)}-${rowNumber}`,
+      batchId: `BCH-GS-${rowNumber}`,
+      itemIndex: rowNumber,
+      kodeItem: (sKode || '-').toUpperCase(),
+      namaBarang: sNama || 'Item dari Spreadsheet',
+      qtyPallet: sQty,
+      unit: sUnit || 'Box',
+      noBatch: batchEntry.noBatch,
+      boxAwal: batchEntry.boxAwal,
+      boxAkhir: batchEntry.boxAkhir,
+      batches: [batchEntry],
+      lokasiBin: isPendingPlot ? 'BELUM PLOT' : sBin,
+      ...(isPendingPlot ? { pendingBinPlot: true } : {}),
+      ...(sLokasiGudang && sLokasiGudang !== '-' ? { lokasiGudang: sLokasiGudang } : {}),
+      ...(sGudangAsal && sGudangAsal !== '-' ? { gudangAsal: sGudangAsal } : {}),
+      ...(operList.length > 0 ? { operHistory: operList } : {}),
+      statusQc: parsedQc,
+      ...(sKet && sKet !== '-' ? { keterangan: sKet } : {}),
+      status: sStatus,
+      ...(sTujuan && sTujuan !== '-' ? { tujuanPengambilan: sTujuan } : {}),
+      ...(sTglAmbil ? { tanggalPengambilan: sTglAmbil } : {}),
+      ...(sPetugas && sPetugas !== '-' ? { petugasPengambilan: sPetugas } : {}),
+      ...(linkedSj?.id ? { suratJalanId: linkedSj.id } : {}),
+      ...(sSj && sSj !== '-'
+        ? { noSuratJalan: sSj }
+        : linkedSj?.noSuratJalan
+        ? { noSuratJalan: linkedSj.noSuratJalan }
+        : {}),
+      submittedAt: sSubmitted || nowIso,
+      updatedAt: sUpdated || sSubmitted || nowIso,
+      lastUpdateAction:
+        sLastAction && sLastAction !== '-' ? sLastAction : 'Dipulihkan dari Google Sheets'
+    };
+
+    grouped.set(groupKey, rec);
+    batchAccumulator.set(groupKey, [batchEntry]);
+  });
+
+  return Array.from(grouped.values()).map((rec) => {
+    if (rec.batches && rec.batches.length <= 1) {
+      return rec;
+    }
+    return rec;
+  });
+}
+
 /**
  * Audit & compare System PalletRecords vs Google Sheets rows (read-only)
  */
@@ -1712,7 +2024,15 @@ export function compareSystemWithSheetRows(
 
   const matchedGroups = new Map<string, { sys: PalletRecord; rows: ParsedSheetRow[] }>();
   const diffs: SheetDiffEntry[] = [];
+  const extraRecordsByKey = new Map<string, PalletRecord>();
   const extraRecordsForImport: PalletRecord[] = [];
+  const parsedAllSheetRecords = parsePalletRecordsFromSheetValues(sheetValues, suratJalanHistory);
+  const parsedSheetById = new Map<string, PalletRecord>();
+  const parsedSheetByBarcode = new Map<string, PalletRecord>();
+  parsedAllSheetRecords.forEach((rec) => {
+    parsedSheetById.set(rec.id, rec);
+    if (rec.barcodeNumber) parsedSheetByBarcode.set(normVal(rec.barcodeNumber), rec);
+  });
   let matchedCount = 0;
   let mismatchedCount = 0;
 
@@ -1748,8 +2068,11 @@ export function compareSystemWithSheetRows(
       sysByComposite.get(comp);
 
     if (!matchedSys) {
+      const reconstructed =
+        (sId && parsedSheetById.get(sId)) ||
+        (sBarcode && parsedSheetByBarcode.get(normVal(sBarcode)));
       const nowIso = new Date().toISOString();
-      const newRec: PalletRecord = {
+      const newRec: PalletRecord = reconstructed || {
         id: sId || `plt-gs-${Date.now()}-${rowNumber}`,
         nomorPallet: (sPallet || `PLT-${rowNumber}`).toUpperCase(),
         barcodeNumber: sBarcode || `PLT-GS-${Date.now().toString().slice(-6)}-${rowNumber}`,
@@ -1772,19 +2095,22 @@ export function compareSystemWithSheetRows(
         updatedAt: nowIso,
         lastUpdateAction: 'Impor dari Google Sheets'
       };
-      extraRecordsForImport.push(newRec);
-      diffs.push({
-        kind: 'extra_in_sheet',
-        keyLabel: newRec.id,
-        nomorPallet: newRec.nomorPallet,
-        namaBarang: newRec.namaBarang,
-        lokasiBin: newRec.lokasiBin,
-        systemSummary: '(Tidak ada di Sistem)',
-        sheetSummary: `Baris #${rowNumber}: ${sStatus} (${parsedQc}) · ${sQty} ${sUnit} · Bin ${sBin}`,
-        differences: ['Hanya ada di Google Sheets (bisa ditarik masuk ke sistem)'],
-        rowNumber,
-        parsedExtraRecord: newRec
-      });
+      if (!extraRecordsByKey.has(newRec.id)) {
+        extraRecordsByKey.set(newRec.id, newRec);
+        extraRecordsForImport.push(newRec);
+        diffs.push({
+          kind: 'extra_in_sheet',
+          keyLabel: newRec.id,
+          nomorPallet: newRec.nomorPallet,
+          namaBarang: newRec.namaBarang,
+          lokasiBin: newRec.lokasiBin,
+          systemSummary: '(Tidak ada di Sistem)',
+          sheetSummary: `Baris #${rowNumber}: ${newRec.status || 'IN'} (${resolvePalletQcStatus(newRec)}) · ${newRec.qtyPallet} ${newRec.unit || 'Box'} · Bin ${newRec.lokasiBin}`,
+          differences: ['Hanya ada di Google Sheets (bisa ditarik masuk ke sistem)'],
+          rowNumber,
+          parsedExtraRecord: newRec
+        });
+      }
       return;
     }
 

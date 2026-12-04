@@ -795,6 +795,77 @@ export function resolvePalletWarehouseLocation(
   return 'Gd Krian';
 }
 
+export function isRecordInWarehouseArea(
+  record: Pick<PalletRecord, 'lokasiBin' | 'lokasiGudang' | 'pendingBinPlot'>,
+  locationGroup: WarehouseLocationGroup,
+  allWarehouses: MasterWarehouse[] = DEFAULT_MASTER_WAREHOUSES
+): boolean {
+  const canonicalArea = mapGroupToCanonicalWarehouse(locationGroup);
+  const upperBin = (record.lokasiBin || '').trim().toUpperCase();
+  const isPending = isPalletPendingBinPlot(record);
+  const prefix =
+    upperBin && upperBin !== 'BELUM PLOT' && !isPending
+      ? upperBin.split(/[.\s-]+/)[0]
+      : '';
+
+  if (prefix) {
+    const matchedWh = allWarehouses.find((w) => {
+      const l = (w.rackLeftPrefix || '').trim().toUpperCase();
+      const r = (w.rackRightPrefix || '').trim().toUpperCase();
+      return (l && l === prefix) || (r && r === prefix);
+    });
+    if (matchedWh) {
+      return matchedWh.locationGroup === locationGroup;
+    }
+    if (/^137/i.test(upperBin)) {
+      return locationGroup === 'Gd. 137';
+    }
+    if (/^(S3|SJA\s*3)/i.test(upperBin)) {
+      return locationGroup === 'SJA 3';
+    }
+  }
+
+  return resolvePalletWarehouseLocation(record, allWarehouses) === canonicalArea;
+}
+
+export function isRecordInWarehouse(
+  record: Pick<PalletRecord, 'lokasiBin' | 'lokasiGudang' | 'pendingBinPlot'>,
+  wh: MasterWarehouse,
+  allWarehouses: MasterWarehouse[] = DEFAULT_MASTER_WAREHOUSES
+): boolean {
+  if (!isRecordInWarehouseArea(record, wh.locationGroup, allWarehouses)) {
+    return false;
+  }
+  if (isPalletPendingBinPlot(record)) {
+    return true;
+  }
+  const upperBin = (record.lokasiBin || '').trim().toUpperCase();
+  const prefix = upperBin.split(/[.\s-]+/)[0];
+  const left = (wh.rackLeftPrefix || '').trim().toUpperCase();
+  const right = (wh.rackRightPrefix || '').trim().toUpperCase();
+
+  if (prefix && ((left && prefix === left) || (right && prefix === right))) {
+    return true;
+  }
+
+  const groupWarehouses = allWarehouses.filter(
+    (w) => w.locationGroup === wh.locationGroup
+  );
+  const matchedAnyInGroup = groupWarehouses.some((gw) => {
+    const l = (gw.rackLeftPrefix || '').trim().toUpperCase();
+    const r = (gw.rackRightPrefix || '').trim().toUpperCase();
+    return Boolean(prefix && ((l && prefix === l) || (r && prefix === r)));
+  });
+
+  if (!matchedAnyInGroup) {
+    const primaryInGroup =
+      groupWarehouses.find((w) => w.status === 'ACTIVE') || groupWarehouses[0];
+    return primaryInGroup ? primaryInGroup.id === wh.id : true;
+  }
+
+  return false;
+}
+
 export function isSukodonoDestination(destination?: string): boolean {
   return /sukodono|sja\s*3/i.test((destination || '').trim());
 }

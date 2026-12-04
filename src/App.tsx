@@ -29,7 +29,8 @@ import {
   mapGroupToCanonicalWarehouse,
   resolvePalletQcStatus,
   isSukodonoDestination,
-  isPalletPendingBinPlot
+  isPalletPendingBinPlot,
+  isRecordInWarehouse
 } from './types/warehouse';
 import { PalletInputForm } from './components/PalletInputForm';
 import { BarcodeResultsView } from './components/BarcodeResultsView';
@@ -48,13 +49,19 @@ import {
   PalletBinAllocationItem
 } from './components/SuratJalanReceiveModal';
 import { LocationPortalView } from './components/LocationPortalView';
-import { PoMonitoringView } from './components/PoMonitoringView';
+import { PoMonitoringView, normalizePoNumbersPerSiteAndYear } from './components/PoMonitoringView';
+import {
+  DeletePasswordModal,
+  HiddenRecoveryModal,
+  PendingDeletePrompt
+} from './components/SecurityRecoveryModals';
 import {
   GoogleSheetsSyncView,
   SyncActivityLogItem
 } from './components/GoogleSheetsSyncView';
 import {
   DEFAULT_SPREADSHEET_URL,
+  DEFAULT_PALLET_TAB_TITLE,
   DEFAULT_APPS_SCRIPT_SECRET,
   SyncAllResult,
   initGoogleSheetsAuth,
@@ -63,6 +70,9 @@ import {
   getGoogleSheetsAccessToken,
   syncAllDataToSpreadsheet,
   syncAllDataViaAppsScript,
+  readSheetValues,
+  readSheetValuesViaAppsScript,
+  parsePalletRecordsFromSheetValues,
   isValidAppsScriptUrl,
   extractSpreadsheetId
 } from './services/googleSheets';
@@ -118,7 +128,9 @@ import {
   subscribeToSheetsBridgeConfig,
   saveSheetsBridgeConfig,
   subscribeToPoRequests,
-  savePoRequestsList
+  savePoRequestsList,
+  PalletRecoverySnapshot,
+  savePalletRecoverySnapshotCloud
 } from './services/firebase';
 import {
   PlusCircle,
@@ -155,6 +167,84 @@ const BLACKLIST_STORAGE_KEYS = ['wh_master_blacklist_v1'];
 const USER_STORAGE_KEYS = ['wh_warehouse_users_v1'];
 const SURAT_STORAGE_KEYS = ['wh_surat_jalan_records_v1', 'wh_surat_jalan_records'];
 const PO_STORAGE_KEY = 'wh_po_requests_sja3_v1';
+const PALLET_RECOVERY_VAULT_KEY = 'wh_pallet_recovery_vault_v1';
+const MAX_LOCAL_RECOVERY_SNAPSHOTS = 6;
+
+function computeRecordsSignature(list: PalletRecord[]): string {
+  if (!list || list.length === 0) return '0';
+  let totalQty = 0;
+  let latestTs = '';
+  for (const r of list) {
+    totalQty += Number(r.qtyPallet) || 0;
+    const ts = r.updatedAt || r.submittedAt || '';
+    if (ts > latestTs) latestTs = ts;
+  }
+  const first = list[0];
+  const last = list[list.length - 1];
+  return `${list.length}:${totalQty}:${latestTs}:${first?.id || ''}:${last?.id || ''}`;
+}
+
+function loadLocalRecoverySnapshots(): PalletRecoverySnapshot[] {
+  try {
+    const raw = localStorage.getItem(PALLET_RECOVERY_VAULT_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter((s) => s && s.id && Array.isArray(s.records) && s.records.length > 0)
+      .map((s) => ({
+        ...s,
+        recordCount: s.records.length,
+        chunkCount: 1,
+        source: 'local' as const
+      }))
+      .sort((a, b) => new Date(b.savedAt).getTime() - new Date(a.savedAt).getTime());
+  } catch {
+    return [];
+  }
+}
+
+function appendLocalRecoverySnapshot(
+  targetRecords: PalletRecord[],
+  reason: string
+): PalletRecoverySnapshot[] {
+  const clean = (targetRecords || []).filter(
+    (r) => r && r.id && !String(r.id).startsWith('demo-')
+  );
+  if (clean.length === 0) return loadLocalRecoverySnapshots();
+
+  const existing = loadLocalRecoverySnapshots();
+  const newSig = computeRecordsSignature(clean);
+  if (existing.length > 0) {
+    const latest = existing[0];
+    const latestSig = computeRecordsSignature(latest.records || []);
+    if (latestSig === newSig && latest.reason === reason) {
+      return existing;
+    }
+  }
+
+  const snap: PalletRecoverySnapshot = {
+    id: `${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+    savedAt: new Date().toISOString(),
+    reason,
+    recordCount: clean.length,
+    chunkCount: 1,
+    source: 'local',
+    records: clean
+  };
+
+  let nextList = [snap, ...existing].slice(0, MAX_LOCAL_RECOVERY_SNAPSHOTS);
+  while (nextList.length > 0) {
+    try {
+      localStorage.setItem(PALLET_RECOVERY_VAULT_KEY, JSON.stringify(nextList));
+      return nextList;
+    } catch {
+      if (nextList.length === 1) break;
+      nextList = nextList.slice(0, nextList.length - 1);
+    }
+  }
+  return existing;
+}
 
 // Tracking Deleted Entity IDs to prevent deleted items from resurrecting
 const DELETED_ITEMS_KEY = 'pallettrack_deleted_master_items_v1';
@@ -403,7 +493,8 @@ function loadSavedPoRequests(): PoRequestRecord[] {
     if (stored) {
       const parsed = JSON.parse(stored);
       if (Array.isArray(parsed)) {
-        return parsed.filter((p) => p && p.id && p.noPo);
+        const valid = parsed.filter((p) => p && p.id && p.noPo);
+        return normalizePoNumbersPerSiteAndYear(valid).normalized;
       }
     }
   } catch (e) {
@@ -537,8 +628,86 @@ export default function App() {
   const [poRequests, setPoRequests] = useState<PoRequestRecord[]>(loadSavedPoRequests);
   const poRequestsRef = useRef<PoRequestRecord[]>(poRequests);
   poRequestsRef.current = poRequests;
+  const lastAutoNormalizedPoSigRef = useRef<string>('');
   const [records, setRecords] = useState<PalletRecord[]>(loadSavedRecords);
+  const recordsRef = useRef<PalletRecord[]>(records);
+  recordsRef.current = records;
+  const lastNonEmptyRecordsRef = useRef<PalletRecord[]>(records.length > 0 ? records : []);
+  const lastAutoSnapshotSigRef = useRef<string>('');
+  const [localRecoverySnapshots, setLocalRecoverySnapshots] = useState<PalletRecoverySnapshot[]>(
+    loadLocalRecoverySnapshots
+  );
+  const [isHiddenRecoveryOpen, setIsHiddenRecoveryOpen] = useState(false);
+  const [pendingDeletePrompt, setPendingDeletePrompt] = useState<PendingDeletePrompt | null>(null);
+  const pendingDeleteActionRef = useRef<{
+    action: () => Promise<void> | void;
+    resolve: (confirmed: boolean) => void;
+  } | null>(null);
+  const secretTapRef = useRef<{ count: number; lastTs: number }>({ count: 0, lastTs: 0 });
   const [currentBatch, setCurrentBatch] = useState<BatchSubmission | null>(null);
+
+  const captureRecoverySnapshot = useCallback(
+    async (targetRecords: PalletRecord[], reason: string, syncToCloud: boolean = true) => {
+      if (!targetRecords || targetRecords.length === 0) return;
+      const updatedLocal = appendLocalRecoverySnapshot(targetRecords, reason);
+      setLocalRecoverySnapshots(updatedLocal);
+      if (syncToCloud) {
+        const sig = computeRecordsSignature(targetRecords);
+        await savePalletRecoverySnapshotCloud(targetRecords, reason, sig);
+      }
+    },
+    []
+  );
+
+  const requestDeleteWithPassword = useCallback(
+    (prompt: PendingDeletePrompt, action: () => Promise<void> | void): Promise<boolean> => {
+      return new Promise<boolean>((resolve) => {
+        if (pendingDeleteActionRef.current) {
+          pendingDeleteActionRef.current.resolve(false);
+        }
+        pendingDeleteActionRef.current = { action, resolve };
+        setPendingDeletePrompt(prompt);
+      });
+    },
+    []
+  );
+
+  const handleCancelDeletePassword = useCallback(() => {
+    const pending = pendingDeleteActionRef.current;
+    pendingDeleteActionRef.current = null;
+    setPendingDeletePrompt(null);
+    pending?.resolve(false);
+  }, []);
+
+  const handleConfirmDeletePassword = useCallback(async () => {
+    const pending = pendingDeleteActionRef.current;
+    pendingDeleteActionRef.current = null;
+    setPendingDeletePrompt(null);
+    if (!pending) return;
+    try {
+      await pending.action();
+      pending.resolve(true);
+    } catch (err) {
+      console.error('Delete action failed after verification:', err);
+      pending.resolve(false);
+    }
+  }, []);
+
+  const handleSecretRecoveryTap = useCallback(() => {
+    const now = Date.now();
+    if (now - secretTapRef.current.lastTs > 2500) {
+      secretTapRef.current = { count: 1, lastTs: now };
+    } else {
+      secretTapRef.current = {
+        count: secretTapRef.current.count + 1,
+        lastTs: now
+      };
+    }
+    if (secretTapRef.current.count >= 5) {
+      secretTapRef.current = { count: 0, lastTs: 0 };
+      setIsHiddenRecoveryOpen(true);
+    }
+  }, []);
 
   // Shared Cloud Metadata & Latest Snapshots for atomic master reconciliation across devices
   const cloudMetaRef = useRef<MasterRegistryMeta>({
@@ -859,7 +1028,18 @@ export default function App() {
     // 9b. Subscribe to Monitoring Permintaan PO SJA 3
     const unsubscribePoRequests = subscribeToPoRequests((cloudPos) => {
       if (Array.isArray(cloudPos)) {
-        setPoRequests(cloudPos);
+        const { normalized, changedCount } = normalizePoNumbersPerSiteAndYear(cloudPos);
+        poRequestsRef.current = normalized;
+        setPoRequests(normalized);
+        if (changedCount > 0) {
+          const sig = normalized.map((p) => `${p.id}:${p.noPo}`).join('|');
+          if (lastAutoNormalizedPoSigRef.current !== sig) {
+            lastAutoNormalizedPoSigRef.current = sig;
+            savePoRequestsList(normalized).catch((err) => {
+              console.error('Failed to persist normalized PO numbers:', err);
+            });
+          }
+        }
       }
     });
 
@@ -995,12 +1175,65 @@ export default function App() {
     }
   }, [masterWarehouses, activeWarehouseId, portalLocationGroup]);
 
-  // Persist local caches
+  // Preserve any cached local pallet records on boot before cloud sync could overwrite them
   useEffect(() => {
-    try {
-      localStorage.setItem(RECORD_STORAGE_KEYS[0], JSON.stringify(records));
-    } catch (e) {}
-  }, [records]);
+    const initialCached = loadSavedRecords();
+    if (initialCached.length > 0) {
+      const updated = appendLocalRecoverySnapshot(initialCached, 'Cache Lokal Terakhir');
+      setLocalRecoverySnapshots(updated);
+    }
+  }, []);
+
+  // Silent keyboard shortcut (Ctrl + Shift + Alt + R) for hidden recovery panel
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (
+        (e.ctrlKey || e.metaKey) &&
+        e.shiftKey &&
+        e.altKey &&
+        (e.key || '').toLowerCase() === 'r'
+      ) {
+        e.preventDefault();
+        setIsHiddenRecoveryOpen(true);
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, []);
+
+  // Persist local caches & rolling auto-snapshots of last saved pallet state
+  useEffect(() => {
+    if (records.length > 0) {
+      lastNonEmptyRecordsRef.current = records;
+      try {
+        localStorage.setItem(RECORD_STORAGE_KEYS[0], JSON.stringify(records));
+      } catch (e) {}
+
+      const sig = computeRecordsSignature(records);
+      if (sig !== lastAutoSnapshotSigRef.current) {
+        const timer = window.setTimeout(() => {
+          const latestRecords = recordsRef.current;
+          if (latestRecords.length === 0) return;
+          const latestSig = computeRecordsSignature(latestRecords);
+          if (latestSig === lastAutoSnapshotSigRef.current) return;
+          lastAutoSnapshotSigRef.current = latestSig;
+          captureRecoverySnapshot(latestRecords, 'Simpan Terakhir', true).catch(() => {});
+        }, 3000);
+        return () => window.clearTimeout(timer);
+      }
+    } else {
+      if (lastNonEmptyRecordsRef.current.length > 0) {
+        const preserved = appendLocalRecoverySnapshot(
+          lastNonEmptyRecordsRef.current,
+          'Sebelum Data Kosong'
+        );
+        setLocalRecoverySnapshots(preserved);
+      }
+      try {
+        localStorage.setItem(RECORD_STORAGE_KEYS[0], JSON.stringify(records));
+      } catch (e) {}
+    }
+  }, [records, captureRecoverySnapshot]);
 
   useEffect(() => {
     try {
@@ -1392,6 +1625,10 @@ export default function App() {
       }
 
       const timer = window.setTimeout(async () => {
+        if (recordsRef.current.length === 0) {
+          lastSyncedLocalVersionRef.current = localMutationVersionRef.current;
+          return;
+        }
         if (isAutoSyncRunningRef.current) {
           hasQueuedAutoSyncRef.current = true;
           return;
@@ -1423,6 +1660,9 @@ export default function App() {
     }
 
     const timer = window.setTimeout(async () => {
+      if (recordsRef.current.length === 0) {
+        return;
+      }
       if (isAutoSyncRunningRef.current) {
         hasQueuedAutoSyncRef.current = true;
         return;
@@ -1577,10 +1817,20 @@ export default function App() {
   };
 
   const handleDeleteMasterItem = (id: string) => {
-    persistMasterMeta('items', { addDeletedId: id, markTouched: true });
-    setMasterItems((prev) => prev.filter((i) => i.id !== id));
-    deleteMasterItem(id).catch((err) => console.error('Cloud delete item error:', err));
-    broadcastMasterSync('items');
+    const target = masterItems.find((i) => i.id === id);
+    void requestDeleteWithPassword(
+      {
+        title: 'Konfirmasi Hapus Barang',
+        description: `Hapus data master barang${target ? ` "${target.namaBarang}" (${target.kodeItem})` : ''}?`,
+        confirmLabel: 'Hapus Barang'
+      },
+      () => {
+        persistMasterMeta('items', { addDeletedId: id, markTouched: true });
+        setMasterItems((prev) => prev.filter((i) => i.id !== id));
+        deleteMasterItem(id).catch((err) => console.error('Cloud delete item error:', err));
+        broadcastMasterSync('items');
+      }
+    );
   };
 
   // Route Handlers
@@ -1672,10 +1922,20 @@ export default function App() {
   };
 
   const handleDeleteMasterRoute = (id: string) => {
-    persistMasterMeta('routes', { addDeletedId: id, markTouched: true });
-    setMasterRoutes((prev) => prev.filter((r) => r.id !== id));
-    deleteMasterRoute(id).catch((err) => console.error('Cloud delete route error:', err));
-    broadcastMasterSync('routes');
+    const target = masterRoutes.find((r) => r.id === id);
+    void requestDeleteWithPassword(
+      {
+        title: 'Konfirmasi Hapus Rute',
+        description: `Hapus data master rute${target ? ` "${target.namaLokasi}"` : ''}?`,
+        confirmLabel: 'Hapus Rute'
+      },
+      () => {
+        persistMasterMeta('routes', { addDeletedId: id, markTouched: true });
+        setMasterRoutes((prev) => prev.filter((r) => r.id !== id));
+        deleteMasterRoute(id).catch((err) => console.error('Cloud delete route error:', err));
+        broadcastMasterSync('routes');
+      }
+    );
   };
 
   // Vendor Handlers
@@ -1761,12 +2021,22 @@ export default function App() {
   };
 
   const handleDeleteMasterVendor = (id: string) => {
-    const remaining = masterVendors.filter((v) => v.id !== id);
-    ensureVendorsSeeded(remaining);
-    persistMasterMeta('vendors', { addDeletedId: id, markTouched: true });
-    setMasterVendors(remaining);
-    deleteMasterVendor(id).catch((err) => console.error('Cloud delete vendor error:', err));
-    broadcastMasterSync('vendors');
+    const target = masterVendors.find((v) => v.id === id);
+    void requestDeleteWithPassword(
+      {
+        title: 'Konfirmasi Hapus Vendor',
+        description: `Hapus data master vendor${target ? ` "${target.namaVendor}"` : ''}?`,
+        confirmLabel: 'Hapus Vendor'
+      },
+      () => {
+        const remaining = masterVendors.filter((v) => v.id !== id);
+        ensureVendorsSeeded(remaining);
+        persistMasterMeta('vendors', { addDeletedId: id, markTouched: true });
+        setMasterVendors(remaining);
+        deleteMasterVendor(id).catch((err) => console.error('Cloud delete vendor error:', err));
+        broadcastMasterSync('vendors');
+      }
+    );
   };
 
   // Tujuan & Tarif Handlers
@@ -1854,12 +2124,22 @@ export default function App() {
   };
 
   const handleDeleteMasterTariff = (id: string) => {
-    const remaining = masterTariffs.filter((t) => t.id !== id);
-    ensureTariffsSeeded(remaining);
-    persistMasterMeta('tariffs', { addDeletedId: id, markTouched: true });
-    setMasterTariffs(remaining);
-    deleteMasterTariff(id).catch((err) => console.error('Cloud delete tariff error:', err));
-    broadcastMasterSync('tariffs');
+    const target = masterTariffs.find((t) => t.id === id);
+    void requestDeleteWithPassword(
+      {
+        title: 'Konfirmasi Hapus Tarif',
+        description: `Hapus data tarif rute${target ? ` ${target.ruteAwal} → ${target.ruteTujuan}` : ''}?`,
+        confirmLabel: 'Hapus Tarif'
+      },
+      () => {
+        const remaining = masterTariffs.filter((t) => t.id !== id);
+        ensureTariffsSeeded(remaining);
+        persistMasterMeta('tariffs', { addDeletedId: id, markTouched: true });
+        setMasterTariffs(remaining);
+        deleteMasterTariff(id).catch((err) => console.error('Cloud delete tariff error:', err));
+        broadcastMasterSync('tariffs');
+      }
+    );
   };
 
   // Blacklist Handlers
@@ -1900,12 +2180,22 @@ export default function App() {
   };
 
   const handleDeleteBlacklist = (id: string) => {
-    const remaining = blacklistRecords.filter((b) => b.id !== id);
-    ensureBlacklistSeeded(remaining);
-    persistMasterMeta('blacklist', { addDeletedId: id, markTouched: true });
-    setBlacklistRecords(remaining);
-    deleteBlacklistRecord(id).catch((err) => console.error('Cloud delete blacklist error:', err));
-    broadcastMasterSync('blacklist');
+    const target = blacklistRecords.find((b) => b.id === id);
+    void requestDeleteWithPassword(
+      {
+        title: 'Konfirmasi Hapus Blacklist',
+        description: `Hapus data blacklist${target ? ` "${target.identifier}"` : ''}?`,
+        confirmLabel: 'Hapus Blacklist'
+      },
+      () => {
+        const remaining = blacklistRecords.filter((b) => b.id !== id);
+        ensureBlacklistSeeded(remaining);
+        persistMasterMeta('blacklist', { addDeletedId: id, markTouched: true });
+        setBlacklistRecords(remaining);
+        deleteBlacklistRecord(id).catch((err) => console.error('Cloud delete blacklist error:', err));
+        broadcastMasterSync('blacklist');
+      }
+    );
   };
 
   // Warehouse Users Handlers
@@ -1946,12 +2236,22 @@ export default function App() {
   };
 
   const handleDeleteWarehouseUser = (id: string) => {
-    const remaining = warehouseUsers.filter((u) => u.id !== id);
-    ensureUsersSeeded(remaining);
-    persistMasterMeta('users', { addDeletedId: id, markTouched: true });
-    setWarehouseUsers(remaining);
-    deleteWarehouseUser(id).catch((err) => console.error('Cloud delete user error:', err));
-    broadcastMasterSync('users');
+    const target = warehouseUsers.find((u) => u.id === id);
+    void requestDeleteWithPassword(
+      {
+        title: 'Konfirmasi Hapus Petugas',
+        description: `Hapus akun petugas${target ? ` "${target.nama}"` : ''}?`,
+        confirmLabel: 'Hapus Petugas'
+      },
+      () => {
+        const remaining = warehouseUsers.filter((u) => u.id !== id);
+        ensureUsersSeeded(remaining);
+        persistMasterMeta('users', { addDeletedId: id, markTouched: true });
+        setWarehouseUsers(remaining);
+        deleteWarehouseUser(id).catch((err) => console.error('Cloud delete user error:', err));
+        broadcastMasterSync('users');
+      }
+    );
   };
 
   // Master Warehouses Handlers
@@ -2007,13 +2307,23 @@ export default function App() {
   };
 
   const handleDeleteMasterWarehouse = (id: string) => {
-    persistMasterMeta('warehouses', { addDeletedId: id, markTouched: true });
-    setMasterWarehouses((prev) => prev.filter((w) => w.id !== id));
-    if (activeWarehouseId === id) {
-      setActiveWarehouseId(null);
-    }
-    deleteMasterWarehouse(id).catch((err) => console.error('Cloud delete warehouse error:', err));
-    broadcastMasterSync('warehouses');
+    const target = masterWarehouses.find((w) => w.id === id);
+    void requestDeleteWithPassword(
+      {
+        title: 'Konfirmasi Hapus Gudang',
+        description: `Hapus data gudang${target ? ` "${target.namaGudang}"` : ''}?`,
+        confirmLabel: 'Hapus Gudang'
+      },
+      () => {
+        persistMasterMeta('warehouses', { addDeletedId: id, markTouched: true });
+        setMasterWarehouses((prev) => prev.filter((w) => w.id !== id));
+        if (activeWarehouseId === id) {
+          setActiveWarehouseId(null);
+        }
+        deleteMasterWarehouse(id).catch((err) => console.error('Cloud delete warehouse error:', err));
+        broadcastMasterSync('warehouses');
+      }
+    );
   };
 
   // Surat Jalan Save / Update Handler
@@ -2111,44 +2421,60 @@ export default function App() {
   };
 
   const handleDeleteSuratJalan = async (sj: SuratJalanRecord) => {
-    const nowIso = new Date().toISOString();
-    setSuratJalanHistory((prev) => prev.filter((s) => s.id !== sj.id));
+    await requestDeleteWithPassword(
+      {
+        title: 'Konfirmasi Hapus Surat Jalan',
+        description: `Hapus dokumen Surat Jalan ${sj.noSuratJalan} (${sj.ruteTujuanNama || sj.ruteTujuanKode || '-'})?`,
+        confirmLabel: 'Hapus Surat Jalan'
+      },
+      async () => {
+        const nowIso = new Date().toISOString();
+        setSuratJalanHistory((prev) => prev.filter((s) => s.id !== sj.id));
 
-    const affectedPalletIds = new Set<string>();
-    setRecords((prev) =>
-      prev.map((r) => {
-        if (r.suratJalanId === sj.id || (sj.palletIds || []).includes(r.id)) {
-          affectedPalletIds.add(r.id);
-          return {
-            ...r,
-            suratJalanId: undefined,
-            noSuratJalan: undefined,
-            updatedAt: nowIso,
-            lastUpdateAction: `Hapus Surat Jalan ${sj.noSuratJalan}`
-          };
+        const affectedPalletIds = new Set<string>();
+        setRecords((prev) =>
+          prev.map((r) => {
+            if (r.suratJalanId === sj.id || (sj.palletIds || []).includes(r.id)) {
+              affectedPalletIds.add(r.id);
+              return {
+                ...r,
+                suratJalanId: undefined,
+                noSuratJalan: undefined,
+                updatedAt: nowIso,
+                lastUpdateAction: `Hapus Surat Jalan ${sj.noSuratJalan}`
+              };
+            }
+            return r;
+          })
+        );
+
+        await deleteSuratJalanRecord(sj.id);
+        if (affectedPalletIds.size > 0) {
+          const affectedList = recordsRef.current.filter((r) => affectedPalletIds.has(r.id));
+          await Promise.all(
+            affectedList.map((r) => {
+              const cleaned = {
+                ...r,
+                updatedAt: nowIso,
+                lastUpdateAction: `Hapus SJ ${sj.noSuratJalan}`
+              };
+              delete cleaned.suratJalanId;
+              delete cleaned.noSuratJalan;
+              return updatePalletRecord(cleaned).catch(() => undefined);
+            })
+          );
         }
-        return r;
-      })
+        setLocalMutationVersion((v) => v + 1);
+      }
     );
-
-    await deleteSuratJalanRecord(sj.id);
-    if (affectedPalletIds.size > 0) {
-      const affectedList = records.filter((r) => affectedPalletIds.has(r.id));
-      await Promise.all(
-        affectedList.map((r) => {
-          const cleaned = { ...r, updatedAt: nowIso, lastUpdateAction: `Hapus SJ ${sj.noSuratJalan}` };
-          delete cleaned.suratJalanId;
-          delete cleaned.noSuratJalan;
-          return updatePalletRecord(cleaned).catch(() => undefined);
-        })
-      );
-    }
-    setLocalMutationVersion((v) => v + 1);
   };
 
   // Monitoring Permintaan PO SJA 3 Handlers
   const handleAddPoRequest = async (record: PoRequestRecord) => {
-    const next = [record, ...poRequestsRef.current.filter((p) => p.id !== record.id)];
+    const { normalized: next } = normalizePoNumbersPerSiteAndYear([
+      record,
+      ...poRequestsRef.current.filter((p) => p.id !== record.id)
+    ]);
     poRequestsRef.current = next;
     setPoRequests(next);
     try {
@@ -2158,7 +2484,9 @@ export default function App() {
   };
 
   const handleUpdatePoRequest = async (updated: PoRequestRecord) => {
-    const next = poRequestsRef.current.map((p) => (p.id === updated.id ? updated : p));
+    const { normalized: next } = normalizePoNumbersPerSiteAndYear(
+      poRequestsRef.current.map((p) => (p.id === updated.id ? updated : p))
+    );
     poRequestsRef.current = next;
     setPoRequests(next);
     try {
@@ -2168,13 +2496,25 @@ export default function App() {
   };
 
   const handleDeletePoRequest = async (id: string) => {
-    const next = poRequestsRef.current.filter((p) => p.id !== id);
-    poRequestsRef.current = next;
-    setPoRequests(next);
-    try {
-      localStorage.setItem(PO_STORAGE_KEY, JSON.stringify(next));
-    } catch {}
-    await savePoRequestsList(next);
+    const target = poRequestsRef.current.find((p) => p.id === id);
+    await requestDeleteWithPassword(
+      {
+        title: 'Konfirmasi Hapus Permintaan PO',
+        description: `Hapus permintaan PO${target ? ` ${target.noPo} (${target.namaBarang})` : ''}?`,
+        confirmLabel: 'Hapus PO'
+      },
+      async () => {
+        const { normalized: next } = normalizePoNumbersPerSiteAndYear(
+          poRequestsRef.current.filter((p) => p.id !== id)
+        );
+        poRequestsRef.current = next;
+        setPoRequests(next);
+        try {
+          localStorage.setItem(PO_STORAGE_KEY, JSON.stringify(next));
+        } catch {}
+        await savePoRequestsList(next);
+      }
+    );
   };
 
   const handleOpenBinDetail = (binCode: string) => {
@@ -2455,23 +2795,122 @@ export default function App() {
   };
 
   const handleDeleteRecord = (id: string) => {
-    setRecords((prev) => prev.filter((r) => r.id !== id));
-    deletePalletRecord(id).catch((err) =>
-      console.error('Failed to delete pallet record from cloud:', err)
+    const target = recordsRef.current.find((r) => r.id === id);
+    void requestDeleteWithPassword(
+      {
+        title: 'Konfirmasi Hapus Data Pallet',
+        description: `Hapus 1 data pallet${
+          target ? ` (${target.nomorPallet || target.barcodeNumber} · ${target.namaBarang})` : ''
+        }?`,
+        confirmLabel: 'Hapus Pallet'
+      },
+      async () => {
+        if (recordsRef.current.length > 0) {
+          await captureRecoverySnapshot(recordsRef.current, 'Sebelum Hapus Pallet', true);
+        }
+        setRecords((prev) => prev.filter((r) => r.id !== id));
+        deletePalletRecord(id).catch((err) =>
+          console.error('Failed to delete pallet record from cloud:', err)
+        );
+        setLocalMutationVersion((v) => v + 1);
+      }
     );
-    setLocalMutationVersion((v) => v + 1);
   };
 
   const handleClearAllRecords = () => {
-    RECORD_STORAGE_KEYS.forEach((key) => {
-      try {
-        localStorage.removeItem(key);
-      } catch (e) {}
-    });
-    setRecords([]);
-    clearAllPalletRecords().catch((err) =>
-      console.error('Failed to clear cloud pallet records:', err)
+    const count = recordsRef.current.length;
+    void requestDeleteWithPassword(
+      {
+        title: 'Konfirmasi Kosongkan Semua Pallet',
+        description: `Yakin ingin menghapus seluruh ${count} data riwayat pallet secara permanen?`,
+        confirmLabel: 'Kosongkan Semua'
+      },
+      async () => {
+        if (recordsRef.current.length > 0) {
+          await captureRecoverySnapshot(recordsRef.current, 'Sebelum Kosongkan Semua', true);
+        }
+        RECORD_STORAGE_KEYS.forEach((key) => {
+          try {
+            localStorage.removeItem(key);
+          } catch (e) {}
+        });
+        setRecords([]);
+        clearAllPalletRecords().catch((err) =>
+          console.error('Failed to clear cloud pallet records:', err)
+        );
+        setLocalMutationVersion((v) => v + 1);
+      }
     );
+  };
+
+  const handleClearScopedRecords = (recordIds: string[]) => {
+    if (!recordIds || recordIds.length === 0) return;
+    void requestDeleteWithPassword(
+      {
+        title: 'Konfirmasi Kosongkan Riwayat Pallet',
+        description: `Yakin ingin menghapus ${recordIds.length} data riwayat pallet pada area gudang aktif ini?`,
+        confirmLabel: `Hapus ${recordIds.length} Pallet`
+      },
+      async () => {
+        if (recordsRef.current.length > 0) {
+          await captureRecoverySnapshot(
+            recordsRef.current,
+            `Sebelum Kosongkan ${recordIds.length} Pallet`,
+            true
+          );
+        }
+        const idSet = new Set(recordIds);
+        setRecords((prev) => prev.filter((r) => !idSet.has(r.id)));
+        Promise.all(
+          recordIds.map((id) =>
+            deletePalletRecord(id).catch((err) =>
+              console.error('Failed to delete scoped pallet record from cloud:', err)
+            )
+          )
+        ).catch(() => {});
+        setLocalMutationVersion((v) => v + 1);
+      }
+    );
+  };
+
+  const handleRestoreRecoverySnapshot = async (
+    restoredRecords: PalletRecord[],
+    mode: 'merge' | 'replace'
+  ) => {
+    const cleanIncoming = (restoredRecords || []).filter(
+      (r) => r && r.id && !String(r.id).startsWith('demo-')
+    );
+    if (cleanIncoming.length === 0) return;
+
+    if (mode === 'replace') {
+      await clearAllPalletRecords();
+      setRecords(cleanIncoming);
+      try {
+        localStorage.setItem(RECORD_STORAGE_KEYS[0], JSON.stringify(cleanIncoming));
+      } catch {}
+      await savePalletRecordsBatch(cleanIncoming);
+    } else {
+      const current = recordsRef.current;
+      const byId = new Map<string, PalletRecord>();
+      current.forEach((r) => byId.set(r.id, r));
+      const toUpload: PalletRecord[] = [];
+      cleanIncoming.forEach((r) => {
+        if (!byId.has(r.id)) {
+          byId.set(r.id, r);
+          toUpload.push(r);
+        }
+      });
+      const merged = Array.from(byId.values()).sort(
+        (a, b) => new Date(b.submittedAt).getTime() - new Date(a.submittedAt).getTime()
+      );
+      setRecords(merged);
+      try {
+        localStorage.setItem(RECORD_STORAGE_KEYS[0], JSON.stringify(merged));
+      } catch {}
+      if (toUpload.length > 0) {
+        await savePalletRecordsBatch(toUpload);
+      }
+    }
     setLocalMutationVersion((v) => v + 1);
   };
 
@@ -2598,6 +3037,10 @@ export default function App() {
         )
     : [];
 
+  const activeWarehouseHistoryCount = activeWarehouse
+    ? records.filter((r) => isRecordInWarehouse(r, activeWarehouse, masterWarehouses)).length
+    : records.length;
+
   const notesCheckCount = records.filter(
     (r) => (r.keterangan || '').trim().length > 0
   ).length;
@@ -2670,6 +3113,58 @@ export default function App() {
       onDeleteWarehouseUser={handleDeleteWarehouseUser}
       suratJalanHistory={suratJalanHistory}
     />
+  );
+
+  const handlePullPalletRecoveryFromGoogleSheets = async (): Promise<{
+    count: number;
+    tabTitle: string;
+  }> => {
+    const targetTab = selectedSheetTab || DEFAULT_PALLET_TAB_TITLE;
+    let tabTitle = targetTab;
+    let values: string[][] = [];
+
+    if (isValidAppsScriptUrl(appsScriptUrl)) {
+      const res = await readSheetValuesViaAppsScript(appsScriptUrl, appsScriptSecret, targetTab);
+      tabTitle = res.tabTitle || targetTab;
+      values = res.values || [];
+    } else if (getGoogleSheetsAccessToken()) {
+      values = await readSheetValues(extractSpreadsheetId(spreadsheetInput), targetTab);
+    } else {
+      throw new Error(
+        'Koneksi Google Sheets (Apps Script Bridge / Login Google) belum aktif. Hubungkan dulu di menu Integrasi Google Sheets, atau unduh tab Data GBJ sebagai CSV lalu gunakan tombol "Impor CSV (Data GBJ)".'
+      );
+    }
+
+    const parsed = parsePalletRecordsFromSheetValues(values, suratJalanHistory);
+    if (parsed.length > 0) {
+      await handleRestoreRecoverySnapshot(parsed, 'merge');
+    }
+    return { count: parsed.length, tabTitle };
+  };
+
+  const sharedSecurityModals = (
+    <>
+      <DeletePasswordModal
+        prompt={pendingDeletePrompt}
+        onCancel={handleCancelDeletePassword}
+        onConfirmSuccess={handleConfirmDeletePassword}
+      />
+      <HiddenRecoveryModal
+        isOpen={isHiddenRecoveryOpen}
+        onClose={() => setIsHiddenRecoveryOpen(false)}
+        currentRecords={records}
+        suratJalanHistory={suratJalanHistory}
+        localSnapshots={localRecoverySnapshots}
+        onRestoreSnapshot={handleRestoreRecoverySnapshot}
+        onCreateManualSnapshot={() =>
+          captureRecoverySnapshot(recordsRef.current, 'Snapshot Manual', true)
+        }
+        onPullFromGoogleSheets={handlePullPalletRecoveryFromGoogleSheets}
+        onSyncToGoogleSheets={async () => {
+          await executeSheetsSync('Manual');
+        }}
+      />
+    </>
   );
 
   // ISOLATED QR SCAN SURAT JALAN RECEIVE MODE (?sj_receive=...) -> Alokasi Multi-Bin oleh Petugas Penerima
@@ -2760,24 +3255,27 @@ export default function App() {
     })();
 
     return (
-      <PoMonitoringView
-        poRequests={poRequests}
-        masterItems={masterItems}
-        suratJalanHistory={suratJalanHistory}
-        onAddPoRequest={handleAddPoRequest}
-        onUpdatePoRequest={handleUpdatePoRequest}
-        onDeletePoRequest={handleDeletePoRequest}
-        isCloudConnected={isCloudConnected}
-        isDarkMode={isDarkMode}
-        onToggleDarkMode={() => setIsDarkMode(!isDarkMode)}
-        onBackToPortal={
-          isDirectPoUrl
-            ? undefined
-            : () => {
-                setIsPoMonitoringStandalone(false);
-              }
-        }
-      />
+      <>
+        <PoMonitoringView
+          poRequests={poRequests}
+          masterItems={masterItems}
+          suratJalanHistory={suratJalanHistory}
+          onAddPoRequest={handleAddPoRequest}
+          onUpdatePoRequest={handleUpdatePoRequest}
+          onDeletePoRequest={handleDeletePoRequest}
+          isCloudConnected={isCloudConnected}
+          isDarkMode={isDarkMode}
+          onToggleDarkMode={() => setIsDarkMode(!isDarkMode)}
+          onBackToPortal={
+            isDirectPoUrl
+              ? undefined
+              : () => {
+                  setIsPoMonitoringStandalone(false);
+                }
+          }
+        />
+        {sharedSecurityModals}
+      </>
     );
   }
 
@@ -2833,8 +3331,10 @@ export default function App() {
           isCloudConnected={isCloudConnected}
           isDarkMode={isDarkMode}
           onToggleDarkMode={() => setIsDarkMode(!isDarkMode)}
+          onSecretBrandTap={handleSecretRecoveryTap}
         />
         {sharedMasterModal}
+        {sharedSecurityModals}
       </>
     );
   }
@@ -2885,9 +3385,20 @@ export default function App() {
       {/* ---------------------------------------------------------------- */}
       {/* LEFT SIDEBAR NAVIGATION                                          */}
       {/* ---------------------------------------------------------------- */}
+      {/* Mobile Drawer Backdrop */}
+      {isMobileMenuOpen && (
+        <div
+          className="no-print fixed inset-0 z-[44] bg-slate-950/50 backdrop-blur-[1px] md:hidden"
+          onClick={() => setIsMobileMenuOpen(false)}
+          aria-hidden="true"
+        />
+      )}
+
       <aside
-        className={`no-print w-full md:w-64 xl:w-72 bg-white dark:bg-[#0f141c] border-r border-slate-200 dark:border-slate-800 flex flex-col shrink-0 md:sticky md:top-0 md:h-screen z-40 select-none shadow-sm transition-all ${
-          isMobileMenuOpen ? 'block' : 'hidden md:flex'
+        className={`no-print bg-white dark:bg-[#0f141c] border-r border-slate-200 dark:border-slate-800 flex-col shrink-0 select-none shadow-lg md:shadow-sm transition-all ${
+          isMobileMenuOpen
+            ? 'fixed inset-y-0 left-0 z-[45] w-72 max-w-[85vw] h-dvh flex md:sticky md:top-0 md:h-screen md:w-64 xl:w-72 md:z-40'
+            : 'hidden md:flex md:sticky md:top-0 md:h-screen md:w-64 xl:w-72 md:z-40'
         }`}
       >
         {/* Brand Header (Klik Logo / PalletTrack untuk kembali ke Menu Lokasi Utama) */}
@@ -2922,7 +3433,8 @@ export default function App() {
             <button
               type="button"
               onClick={() => setIsMobileMenuOpen(false)}
-              className="md:hidden p-1.5 text-slate-400 hover:text-white shrink-0"
+              className="md:hidden p-1.5 rounded-lg text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-slate-800 shrink-0 cursor-pointer"
+              aria-label="Tutup Menu"
             >
               <X className="w-5 h-5" />
             </button>
@@ -2964,7 +3476,7 @@ export default function App() {
                   setActiveTab('input');
                   setIsMobileMenuOpen(false);
                 }}
-                className={`w-full flex items-center justify-between px-3 py-2.5 rounded-xl text-xs font-semibold transition-all ${
+                className={`w-full flex items-center justify-between px-3 py-2.5 rounded-xl text-xs font-semibold transition-all cursor-pointer ${
                   activeTab === 'input'
                     ? 'bg-blue-600 text-white shadow-md shadow-blue-600/20'
                     : 'text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800/60'
@@ -2983,7 +3495,7 @@ export default function App() {
                     setActiveTab('results');
                     setIsMobileMenuOpen(false);
                   }}
-                  className={`w-full flex items-center justify-between px-3 py-2.5 rounded-xl text-xs font-semibold transition-all ${
+                  className={`w-full flex items-center justify-between px-3 py-2.5 rounded-xl text-xs font-semibold transition-all cursor-pointer ${
                     activeTab === 'results'
                       ? 'bg-blue-600 text-white shadow-md shadow-blue-600/20'
                       : 'text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800/60'
@@ -3005,7 +3517,7 @@ export default function App() {
                   setActiveTab('history');
                   setIsMobileMenuOpen(false);
                 }}
-                className={`w-full flex items-center justify-between px-3 py-2.5 rounded-xl text-xs font-semibold transition-all ${
+                className={`w-full flex items-center justify-between px-3 py-2.5 rounded-xl text-xs font-semibold transition-all cursor-pointer ${
                   activeTab === 'history'
                     ? 'bg-blue-600 text-white shadow-md shadow-blue-600/20'
                     : 'text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800/60'
@@ -3022,7 +3534,7 @@ export default function App() {
                       : 'bg-slate-200 dark:bg-slate-800 text-slate-700 dark:text-slate-300'
                   }`}
                 >
-                  {records.length}
+                  {activeWarehouseHistoryCount}
                 </span>
               </button>
 
@@ -3032,7 +3544,7 @@ export default function App() {
                   setActiveTab('bin_map');
                   setIsMobileMenuOpen(false);
                 }}
-                className={`w-full flex items-center justify-between px-3 py-2.5 rounded-xl text-xs font-semibold transition-all ${
+                className={`w-full flex items-center justify-between px-3 py-2.5 rounded-xl text-xs font-semibold transition-all cursor-pointer ${
                   activeTab === 'bin_map'
                     ? 'bg-blue-600 text-white shadow-md shadow-blue-600/20'
                     : 'text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800/60'
@@ -3050,7 +3562,7 @@ export default function App() {
                   setActiveTab('notes_check');
                   setIsMobileMenuOpen(false);
                 }}
-                className={`w-full flex items-center justify-between px-3 py-2.5 rounded-xl text-xs font-semibold transition-all ${
+                className={`w-full flex items-center justify-between px-3 py-2.5 rounded-xl text-xs font-semibold transition-all cursor-pointer ${
                   activeTab === 'notes_check'
                     ? 'bg-amber-600 text-white shadow-md shadow-amber-600/20'
                     : 'text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800/60'
@@ -3079,7 +3591,7 @@ export default function App() {
                   setActiveTab('update_monitor');
                   setIsMobileMenuOpen(false);
                 }}
-                className={`w-full flex items-center justify-between px-3 py-2.5 rounded-xl text-xs font-semibold transition-all ${
+                className={`w-full flex items-center justify-between px-3 py-2.5 rounded-xl text-xs font-semibold transition-all cursor-pointer ${
                   activeTab === 'update_monitor'
                     ? 'bg-blue-600 text-white shadow-md shadow-blue-600/20'
                     : 'text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800/60'
@@ -3116,7 +3628,7 @@ export default function App() {
                   setActiveTab('surat_jalan');
                   setIsMobileMenuOpen(false);
                 }}
-                className={`w-full flex items-center justify-between px-3 py-2.5 rounded-xl text-xs font-semibold transition-all ${
+                className={`w-full flex items-center justify-between px-3 py-2.5 rounded-xl text-xs font-semibold transition-all cursor-pointer ${
                   activeTab === 'surat_jalan'
                     ? 'bg-blue-600 text-white shadow-md shadow-blue-600/20'
                     : 'text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800/60'
@@ -3148,7 +3660,7 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => openMasterModal('tujuan_tarif')}
-                className="w-full flex items-center justify-between px-3 py-2.5 rounded-xl text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-cyan-50 dark:hover:bg-cyan-950/40 hover:text-cyan-600 dark:hover:text-cyan-400 transition-colors group"
+                className="w-full flex items-center justify-between px-3 py-2.5 rounded-xl text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-cyan-50 dark:hover:bg-cyan-950/40 hover:text-cyan-600 dark:hover:text-cyan-400 transition-colors group cursor-pointer"
                 title="Buka User Management & Master Data Aplikasi"
               >
                 <div className="flex items-center gap-2.5">
@@ -3166,7 +3678,7 @@ export default function App() {
                   setActiveTab('google_sheets');
                   setIsMobileMenuOpen(false);
                 }}
-                className={`w-full flex items-center justify-between px-3 py-2.5 rounded-xl text-xs font-semibold transition-all ${
+                className={`w-full flex items-center justify-between px-3 py-2.5 rounded-xl text-xs font-semibold transition-all cursor-pointer ${
                   activeTab === 'google_sheets'
                     ? 'bg-emerald-600 text-white shadow-md shadow-emerald-600/20'
                     : 'text-slate-700 dark:text-slate-300 hover:bg-emerald-50 dark:hover:bg-emerald-950/40 hover:text-emerald-700 dark:hover:text-emerald-300'
@@ -3218,7 +3730,7 @@ export default function App() {
                   setIsBackupModalOpen(true);
                   setIsMobileMenuOpen(false);
                 }}
-                className="w-full flex items-center justify-between px-3 py-2.5 rounded-xl text-xs font-semibold text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800/60 transition-colors"
+                className="w-full flex items-center justify-between px-3 py-2.5 rounded-xl text-xs font-semibold text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800/60 transition-colors cursor-pointer"
                 title="Cadangkan atau Pulihkan Data JSON"
               >
                 <div className="flex items-center gap-2.5">
@@ -3235,8 +3747,11 @@ export default function App() {
           {/* Quick Scanner Launcher */}
           <button
             type="button"
-            onClick={() => setIsScannerOpen(true)}
-            className="w-full flex items-center justify-center gap-2 px-3 py-2 rounded-xl text-xs font-bold bg-slate-100 dark:bg-[#161c24] hover:bg-slate-200 dark:hover:bg-slate-800 text-slate-800 dark:text-slate-200 transition-colors"
+            onClick={() => {
+              setIsScannerOpen(true);
+              setIsMobileMenuOpen(false);
+            }}
+            className="w-full flex items-center justify-center gap-2 px-3 py-2 rounded-xl text-xs font-bold bg-slate-100 dark:bg-[#161c24] hover:bg-slate-200 dark:hover:bg-slate-800 text-slate-800 dark:text-slate-200 transition-colors cursor-pointer"
           >
             <Search className="w-3.5 h-3.5 text-blue-600 dark:text-cyan-400" />
             <span>Scan Kamera Barcode / QR Bin</span>
@@ -3274,7 +3789,7 @@ export default function App() {
             <button
               type="button"
               onClick={() => setIsDarkMode(!isDarkMode)}
-              className="p-1.5 rounded-lg border border-slate-200 dark:border-slate-800 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
+              className="p-1.5 rounded-lg border border-slate-200 dark:border-slate-800 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors cursor-pointer"
               title="Ganti Mode Gelap / Terang"
             >
               {isDarkMode ? (
@@ -3341,7 +3856,10 @@ export default function App() {
           <div className="max-w-7xl mx-auto flex flex-col sm:flex-row sm:items-center justify-between gap-2">
             <div>
               <div className="flex items-center gap-2 flex-wrap">
-                <h1 className="text-base font-extrabold text-slate-900 dark:text-white">
+                <h1
+                  onClick={handleSecretRecoveryTap}
+                  className="text-base font-extrabold text-slate-900 dark:text-white select-none"
+                >
                   {tabTitles[activeTab]?.title || 'PalletTrack'}
                 </h1>
                 <span className="text-xs font-semibold text-slate-500 dark:text-slate-400">
@@ -3489,6 +4007,7 @@ export default function App() {
           {activeTab === 'history' && (
             <PalletHistoryTable
               records={records}
+              activeWarehouse={activeWarehouse}
               masterItems={masterItems}
               masterWarehouses={masterWarehouses}
               masterRoutes={masterRoutes}
@@ -3497,6 +4016,7 @@ export default function App() {
               onReorderPallets={handleReorderPallets}
               onDeleteRecord={handleDeleteRecord}
               onClearAll={handleClearAllRecords}
+              onClearScopedRecords={handleClearScopedRecords}
               onNewInput={() => setActiveTab('input')}
               onProcessOutbound={handleProcessOutbound}
               onRestoreOutbound={handleRestoreOutbound}
@@ -3796,6 +4316,8 @@ export default function App() {
         masterItems={masterItems}
         onImportData={handleImportBackupData}
       />
+
+      {sharedSecurityModals}
     </div>
   );
 }
