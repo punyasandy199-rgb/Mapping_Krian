@@ -3,7 +3,9 @@ import QRCode from 'qrcode';
 import {
   PalletRecord,
   DEFAULT_MASTER_WAREHOUSES,
-  resolveBinWarehouseDisplayLabel
+  resolveBinWarehouseDisplayLabel,
+  matchesBinCode,
+  normalizeBinCode
 } from '../types/warehouse';
 import { encodeCode128B } from './code128';
 import { sortBinRecordsByLoadingOrder } from './binSorting';
@@ -64,7 +66,7 @@ export async function downloadPalletLabelPdf(
 
   const defaultFilename =
     records.length === 1
-      ? `Label_Pallet_${records[0].nomorPallet || 'PLT'}_${records[0].lokasiBin || 'Bin'}.pdf`
+      ? `Label_Pallet_${records[0].nomorPallet || 'PLT'}_${normalizeBinCode(records[0].lokasiBin) || 'Bin'}.pdf`
       : `Label_Pallet_Multi_${records.length}_items.pdf`;
 
   doc.save(filename || defaultFilename);
@@ -155,7 +157,7 @@ export async function downloadPalletHistoryReportPdf(
     doc.text(r.nomorPallet || '-', margin + 10, startY + 4.5);
 
     doc.setTextColor(29, 78, 216);
-    doc.text(r.lokasiBin || '-', margin + 30, startY + 4.5);
+    doc.text(normalizeBinCode(r.lokasiBin) || '-', margin + 30, startY + 4.5);
 
     doc.setTextColor(51, 65, 85);
     doc.text(r.kodeItem || '-', margin + 45, startY + 4.5);
@@ -231,18 +233,19 @@ async function renderSingleLabelOnDoc(doc: jsPDF, record: PalletRecord): Promise
   doc.setTextColor(51, 65, 85);
   doc.text(resolveThermalWarehouseHeading(record), 34, 26, { align: 'center' });
 
+  const displayBin = normalizeBinCode(record.lokasiBin) || '5A.01';
   doc.setFontSize(22);
   doc.setFont('helvetica', 'bold');
   doc.setTextColor(15, 23, 42);
-  doc.text(record.lokasiBin || '5A.1', 34, 38, { align: 'center' });
+  doc.text(displayBin, 34, 38, { align: 'center' });
 
   // Generate QR Code URL
   const binScanUrl =
     typeof window !== 'undefined'
       ? `${window.location.origin}${window.location.pathname}?bin=${encodeURIComponent(
-          record.lokasiBin || '5A.1'
+          displayBin
         )}`
-      : `?bin=${record.lokasiBin || '5A.1'}`;
+      : `?bin=${displayBin}`;
 
   try {
     const qrDataUrl = await QRCode.toDataURL(binScanUrl, {
@@ -451,10 +454,8 @@ export async function generateBinManifestPdfDoc(
   const margin = 8;
   const contentWidth = pageWidth - margin * 2; // 194mm
 
-  const targetBin = (binCode || '').trim().toUpperCase();
-  const binOnlyRecords = records.filter(
-    (r) => (r.lokasiBin || '').trim().toUpperCase() === targetBin
-  );
+  const targetBin = (binCode || '').trim();
+  const binOnlyRecords = records.filter((r) => matchesBinCode(r.lokasiBin, targetBin, true));
   const resolvedWhLabel =
     warehouseLabel?.trim().toUpperCase() ||
     resolveBinWarehouseDisplayLabel(targetBin, DEFAULT_MASTER_WAREHOUSES, binOnlyRecords);

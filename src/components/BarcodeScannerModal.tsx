@@ -1,5 +1,10 @@
 import React, { useState } from 'react';
-import { PalletRecord, SuratJalanRecord } from '../types/warehouse';
+import {
+  PalletRecord,
+  SuratJalanRecord,
+  matchesBinCode,
+  normalizeBinCode
+} from '../types/warehouse';
 import { Barcode, Search, X, MapPin, CheckCircle2, AlertCircle, Box, Layers, Tag, QrCode, Truck } from 'lucide-react';
 import { BarcodeRenderer } from './BarcodeRenderer';
 
@@ -75,13 +80,14 @@ export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({
       }
     }
 
-    // 1. Check if matches Bin Location
-    const matchingBinItems = records.filter(
-      (r) => r.lokasiBin.toUpperCase() === cleanQuery
+    // 1. Check if matches Bin Location (supports both 5A.1 and 5A.01a / 5A.01b)
+    const normalizedBinQuery = normalizeBinCode(cleanQuery);
+    const matchingBinItems = records.filter((r) =>
+      matchesBinCode(r.lokasiBin, normalizedBinQuery, true)
     );
 
     if (matchingBinItems.length > 0) {
-      setFoundBinItems({ binCode: cleanQuery, items: matchingBinItems });
+      setFoundBinItems({ binCode: normalizedBinQuery, items: matchingBinItems });
       setFoundBarcodeRecord(null);
       setFoundSuratJalan(null);
       setHasSearched(true);
@@ -129,7 +135,7 @@ export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({
 
         <form onSubmit={handleSearch} className="mt-4 space-y-3">
           <label className="block text-xs font-semibold text-slate-600 dark:text-slate-400">
-            Scan atau Ketik No Barcode (cth: PLT-*) atau Kode Bin (cth: 5A.1)
+            Scan atau Ketik No Barcode (cth: PLT-*) atau Kode Bin (cth: 5A.01)
           </label>
           <div className="flex gap-2">
             <input
@@ -140,7 +146,7 @@ export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({
                 setQuery(e.target.value);
                 setHasSearched(false);
               }}
-              placeholder="Tempel barcode atau kode bin (5A.1)..."
+              placeholder="Tempel barcode atau kode bin (5A.01)..."
               className="flex-1 text-sm font-mono bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg px-3 py-2 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-500"
             />
             <button

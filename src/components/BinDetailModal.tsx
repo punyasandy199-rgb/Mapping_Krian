@@ -12,7 +12,12 @@ import {
   resolveBinWarehouseDisplayLabel,
   getBinMaxCapacity,
   isPalletPendingBinPlot,
-  mapGroupToCanonicalWarehouse
+  mapGroupToCanonicalWarehouse,
+  parseBinCode,
+  normalizeBinCode,
+  formatSubBinCode,
+  isBinSecondFloorEnabled,
+  matchesBinCode
 } from '../types/warehouse';
 import { QrCodeRenderer } from './QrCodeRenderer';
 import { BarcodeRenderer } from './BarcodeRenderer';
@@ -58,6 +63,8 @@ interface BinDetailModalProps {
   onRestoreOutbound?: (palletIds: string[]) => Promise<void> | void;
   onPlotPendingPallet?: (record: PalletRecord, targetBin: string) => Promise<void> | void;
   onPlotPendingPalletsBatch?: (records: PalletRecord[], targetBin: string) => Promise<void> | void;
+  onUpdateRecord?: (updatedRecord: PalletRecord) => Promise<void> | void;
+  onUpdateRecordsBatch?: (updatedRecords: PalletRecord[]) => Promise<void> | void;
   onUpdateMasterWarehouse?: (updatedWarehouse: MasterWarehouse) => void;
 }
 
@@ -77,6 +84,8 @@ export const BinDetailModal: React.FC<BinDetailModalProps> = ({
   onRestoreOutbound,
   onPlotPendingPallet,
   onPlotPendingPalletsBatch,
+  onUpdateRecord,
+  onUpdateRecordsBatch,
   onUpdateMasterWarehouse
 }) => {
   const [isPrintManifestOpen, setIsPrintManifestOpen] = useState(false);
@@ -90,39 +99,143 @@ export const BinDetailModal: React.FC<BinDetailModalProps> = ({
   const [plottingId, setPlottingId] = useState<string | null>(null);
   const [selectedPendingIds, setSelectedPendingIds] = useState<Set<string>>(new Set());
   const [isBulkPlotting, setIsBulkPlotting] = useState(false);
+  const [activeFloorFilter, setActiveFloorFilter] = useState<'all' | 'a' | 'b'>('all');
+  const [pendingTargetFloor, setPendingTargetFloor] = useState<'a' | 'b'>('a');
+  const [updatingFloorId, setUpdatingFloorId] = useState<string | null>(null);
 
   useEffect(() => {
     setSelectedPendingIds(new Set());
+    setIsEditingCap(false);
+    const parsed = parseBinCode(binCode);
+    if (parsed.floor === 'a' || parsed.floor === 'b') {
+      setActiveFloorFilter(parsed.floor);
+      setPendingTargetFloor(parsed.floor);
+    } else {
+      setActiveFloorFilter('all');
+      setPendingTargetFloor('a');
+    }
   }, [binCode, isOpen]);
 
   if (!isOpen || !binCode) return null;
 
-  const upperBin = binCode.trim().toUpperCase();
-  const binWarehouse = resolveWarehouseForBin(upperBin, masterWarehouses, null);
+  const parsedBin = parseBinCode(binCode);
+  const baseBin = parsedBin.baseBin || binCode.trim().toUpperCase();
+  const subBinA = formatSubBinCode(baseBin, 'a');
+  const subBinB = formatSubBinCode(baseBin, 'b');
+  const binWarehouse = resolveWarehouseForBin(baseBin, masterWarehouses, null);
+  const isSecondFloorEnabled = isBinSecondFloorEnabled(baseBin, binWarehouse);
 
-  // Filter and sort all items stored in this Bin (exclude pendingBinPlot):
-  const rawBinRecords = records.filter(
-    (r) => !isPalletPendingBinPlot(r) && (r.lokasiBin || '').trim().toUpperCase() === upperBin
+  // All non-pending records belonging to this base bin (including 5A.1, 5A.01a, 5A.01b)
+  const allBaseBinRecords = records.filter(
+    (r) => !isPalletPendingBinPlot(r) && matchesBinCode(r.lokasiBin, baseBin, true)
   );
+
+  const floorARecords = allBaseBinRecords.filter((r) => parseBinCode(r.lokasiBin).floor === 'a');
+  const floorBRecords = allBaseBinRecords.filter((r) => parseBinCode(r.lokasiBin).floor === 'b');
+  const unassignedFloorRecords = allBaseBinRecords.filter(
+    (r) => parseBinCode(r.lokasiBin).floor === null
+  );
+
+  const uniqueActiveA = new Set(
+    floorARecords
+      .filter((r) => r.status !== 'OUT')
+      .map((r) => (r.nomorPallet || '').trim().toUpperCase() || r.id)
+  ).size;
+  const uniqueActiveB = new Set(
+    floorBRecords
+      .filter((r) => r.status !== 'OUT')
+      .map((r) => (r.nomorPallet || '').trim().toUpperCase() || r.id)
+  ).size;
+
+  // Active target bin code & filtered list based on whether Lt 2 rule is checked
+  const activeViewBinCode = isSecondFloorEnabled
+    ? activeFloorFilter === 'a'
+      ? subBinA
+      : activeFloorFilter === 'b'
+      ? subBinB
+      : baseBin
+    : parsedBin.floor
+    ? parsedBin.canonicalCode
+    : baseBin;
+
+  const rawBinRecords = isSecondFloorEnabled
+    ? activeFloorFilter === 'a'
+      ? floorARecords
+      : activeFloorFilter === 'b'
+      ? floorBRecords
+      : allBaseBinRecords
+    : parsedBin.floor
+    ? records.filter(
+        (r) => !isPalletPendingBinPlot(r) && matchesBinCode(r.lokasiBin, activeViewBinCode, false)
+      )
+    : allBaseBinRecords;
+
   const resolvedWarehouseLabel =
     warehouseLabel?.trim().toUpperCase() ||
-    resolveBinWarehouseDisplayLabel(upperBin, masterWarehouses, rawBinRecords);
+    resolveBinWarehouseDisplayLabel(baseBin, masterWarehouses, allBaseBinRecords);
   const itemsInBin = sortBinRecordsByLoadingOrder(rawBinRecords);
   const activeItems = itemsInBin.filter((r) => r.status !== 'OUT');
   const pickedItems = itemsInBin.filter((r) => r.status === 'OUT');
 
   const totalActiveQty = activeItems.reduce((sum, item) => sum + (Number(item.qtyPallet) || 0), 0);
-  const uniqueActivePallets = new Set(activeItems.map((item) => item.nomorPallet || item.id)).size;
-  const maxCap = getBinMaxCapacity(upperBin, binWarehouse);
+  const uniqueActivePallets = new Set(
+    activeItems.map((item) => (item.nomorPallet || '').trim().toUpperCase() || item.id)
+  ).size;
+
+  const capA = getBinMaxCapacity(subBinA, binWarehouse);
+  const capB = getBinMaxCapacity(subBinB, binWarehouse);
+  const capBase = getBinMaxCapacity(baseBin, binWarehouse);
+
+  const isCombinedSecondFloorView = isSecondFloorEnabled && activeFloorFilter === 'all';
+  const maxCap = isCombinedSecondFloorView
+    ? capA + capB
+    : isSecondFloorEnabled && activeFloorFilter === 'a'
+    ? capA
+    : isSecondFloorEnabled && activeFloorFilter === 'b'
+    ? capB
+    : capBase;
+
+  // Target key when editing capacity override
+  const capEditTargetBin =
+    isSecondFloorEnabled && activeFloorFilter === 'a'
+      ? subBinA
+      : isSecondFloorEnabled && activeFloorFilter === 'b'
+      ? subBinB
+      : baseBin;
+  const capEditTargetKeyUpper = normalizeBinCode(capEditTargetBin).toUpperCase();
+  const capEditCurrentVal =
+    isSecondFloorEnabled && activeFloorFilter === 'a'
+      ? capA
+      : isSecondFloorEnabled && activeFloorFilter === 'b'
+      ? capB
+      : capBase;
+
   const isOver = uniqueActivePallets > maxCap;
   const isFull = uniqueActivePallets === maxCap;
   const sisaSlot = Math.max(0, maxCap - uniqueActivePallets);
   const hasBinOverride = Boolean(
     binWarehouse?.binCapacityOverrides &&
       Object.keys(binWarehouse.binCapacityOverrides).some(
-        (k) => k.trim().toUpperCase() === upperBin
+        (k) => normalizeBinCode(k).toUpperCase() === capEditTargetKeyUpper
       )
   );
+
+  // Target bin when plotting incoming pending operan pallets
+  const plotTargetBin = isSecondFloorEnabled
+    ? pendingTargetFloor === 'b'
+      ? subBinB
+      : subBinA
+    : activeViewBinCode;
+  const plotTargetActiveItems = records.filter(
+    (r) =>
+      r.status !== 'OUT' &&
+      !isPalletPendingBinPlot(r) &&
+      matchesBinCode(r.lokasiBin, plotTargetBin, false)
+  );
+  const plotTargetUniqueActive = new Set(
+    plotTargetActiveItems.map((r) => (r.nomorPallet || '').trim().toUpperCase() || r.id)
+  ).size;
+  const plotTargetMaxCap = getBinMaxCapacity(plotTargetBin, binWarehouse);
 
   const canonicalWhForBin = mapGroupToCanonicalWarehouse(binWarehouse?.locationGroup);
   const pendingIncomingForBinGroup = records.filter(
@@ -132,20 +245,104 @@ export const BinDetailModal: React.FC<BinDetailModalProps> = ({
       resolvePalletWarehouseLocation(r, masterWarehouses) === canonicalWhForBin
   );
 
+  const handleToggleSecondFloor = (checked: boolean) => {
+    if (!onUpdateMasterWarehouse || !binWarehouse) return;
+    const nextMap: Record<string, boolean> = {
+      ...(binWarehouse.binSecondFloorEnabled || {})
+    };
+    Object.keys(nextMap).forEach((k) => {
+      if (parseBinCode(k).baseBin === baseBin) {
+        delete nextMap[k];
+      }
+    });
+    if (checked) {
+      nextMap[baseBin] = true;
+    }
+    onUpdateMasterWarehouse({
+      ...binWarehouse,
+      binSecondFloorEnabled: nextMap
+    });
+    if (!checked) {
+      setActiveFloorFilter('all');
+    }
+    setReorderSuccessMsg(
+      checked
+        ? `Rule Lantai 2 diaktifkan untuk Bin ${baseBin} (${subBinA} & ${subBinB}).`
+        : `Rule Lantai 2 dinonaktifkan untuk Bin ${baseBin}.`
+    );
+    setTimeout(() => setReorderSuccessMsg(null), 3500);
+  };
+
+  const handleAssignPalletFloor = async (item: PalletRecord, floor: 'a' | 'b') => {
+    if (!onUpdateRecord || updatingFloorId) return;
+    const targetSubBin = floor === 'b' ? subBinB : subBinA;
+    if (normalizeBinCode(item.lokasiBin).toUpperCase() === targetSubBin.toUpperCase()) return;
+    try {
+      setUpdatingFloorId(item.id);
+      await onUpdateRecord({
+        ...item,
+        lokasiBin: targetSubBin,
+        lastUpdateAction: `Atur Lantai Bin → ${targetSubBin}`
+      });
+      setReorderSuccessMsg(
+        `Pallet ${item.nomorPallet || item.barcodeNumber} dipindahkan ke ${targetSubBin} (${
+          floor === 'b' ? 'Lt 2' : 'Lt 1'
+        }).`
+      );
+      setTimeout(() => setReorderSuccessMsg(null), 3000);
+    } catch (err) {
+      console.error('Gagal ubah lantai bin pallet:', err);
+    } finally {
+      setUpdatingFloorId(null);
+    }
+  };
+
+  const handleAssignUnmarkedToFloorA = async () => {
+    if (unassignedFloorRecords.length === 0) return;
+    if (!onUpdateRecordsBatch && !onUpdateRecord) return;
+    const updatedList = unassignedFloorRecords.map((item) => ({
+      ...item,
+      lokasiBin: subBinA,
+      lastUpdateAction: `Atur Lantai Bin → ${subBinA}`
+    }));
+    try {
+      setUpdatingFloorId('__BULK_A__');
+      if (onUpdateRecordsBatch) {
+        await onUpdateRecordsBatch(updatedList);
+      } else if (onUpdateRecord) {
+        for (const rec of updatedList) {
+          await onUpdateRecord(rec);
+        }
+      }
+      setReorderSuccessMsg(
+        `${updatedList.length} pallet di Bin ${baseBin} ditandai masuk ke ${subBinA} (Lt 1).`
+      );
+      setTimeout(() => setReorderSuccessMsg(null), 3500);
+    } catch (err) {
+      console.error('Gagal menandai pallet ke Lt 1:', err);
+    } finally {
+      setUpdatingFloorId(null);
+    }
+  };
+
   const handleSaveBinCapOverride = () => {
     if (!onUpdateMasterWarehouse || !binWarehouse) return;
     const nextNum = Math.floor(Number(capInput));
     if (!Number.isFinite(nextNum) || nextNum < 1 || nextNum > 100) return;
     const nextOverrides: Record<string, number> = {
       ...(binWarehouse.binCapacityOverrides || {}),
-      [upperBin]: nextNum
+      [capEditTargetKeyUpper]: nextNum
     };
     onUpdateMasterWarehouse({
       ...binWarehouse,
       binCapacityOverrides: nextOverrides
     });
     setIsEditingCap(false);
-    setReorderSuccessMsg(`Kapasitas Bin ${upperBin} diatur menjadi maks ${nextNum} Pallet.`);
+    setReorderSuccessMsg(
+      isCombinedSecondFloorView
+        ? `Kapasitas per lantai Bin ${baseBin} diatur menjadi maks ${nextNum} Pallet/Lantai.`
+        : `Kapasitas Bin ${capEditTargetBin} diatur menjadi maks ${nextNum} Pallet.`
+    );
     setTimeout(() => setReorderSuccessMsg(null), 3500);
   };
 
@@ -153,7 +350,7 @@ export const BinDetailModal: React.FC<BinDetailModalProps> = ({
     if (!onUpdateMasterWarehouse || !binWarehouse) return;
     const nextOverrides = { ...(binWarehouse.binCapacityOverrides || {}) };
     Object.keys(nextOverrides).forEach((k) => {
-      if (k.trim().toUpperCase() === upperBin) {
+      if (normalizeBinCode(k).toUpperCase() === capEditTargetKeyUpper) {
         delete nextOverrides[k];
       }
     });
@@ -162,30 +359,34 @@ export const BinDetailModal: React.FC<BinDetailModalProps> = ({
       binCapacityOverrides: nextOverrides
     });
     setIsEditingCap(false);
-    setReorderSuccessMsg(`Kapasitas Bin ${upperBin} dikembalikan ke aturan default sisi.`);
+    setReorderSuccessMsg(`Kapasitas Bin ${capEditTargetBin} dikembalikan ke aturan default sisi.`);
     setTimeout(() => setReorderSuccessMsg(null), 3500);
   };
 
   const handleQuickPlotToThisBin = async (pallet: PalletRecord) => {
     if (!onPlotPendingPallet) return;
-    const alreadyInBin = activeItems.some(
-      (r) => (r.nomorPallet || '').trim().toUpperCase() === (pallet.nomorPallet || '').trim().toUpperCase()
+    const alreadyInBin = plotTargetActiveItems.some(
+      (r) =>
+        (r.nomorPallet || '').trim().toUpperCase() ===
+        (pallet.nomorPallet || '').trim().toUpperCase()
     );
-    if (!alreadyInBin && uniqueActivePallets >= maxCap) {
+    if (!alreadyInBin && plotTargetUniqueActive >= plotTargetMaxCap) {
       setReorderSuccessMsg(
-        `Bin ${upperBin} sudah penuh (${uniqueActivePallets}/${maxCap} Pallet). Naikkan kapasitas Bin atau pilih Bin lain.`
+        `Bin ${plotTargetBin} sudah penuh (${plotTargetUniqueActive}/${plotTargetMaxCap} Pallet). Naikkan kapasitas Bin atau pilih Bin lain.`
       );
       return;
     }
     try {
       setPlottingId(pallet.id);
-      await onPlotPendingPallet(pallet, upperBin);
+      await onPlotPendingPallet(pallet, plotTargetBin);
       setSelectedPendingIds((prev) => {
         const next = new Set(prev);
         next.delete(pallet.id);
         return next;
       });
-      setReorderSuccessMsg(`Pallet ${pallet.nomorPallet} berhasil diplot masuk ke Bin ${upperBin}!`);
+      setReorderSuccessMsg(
+        `Pallet ${pallet.nomorPallet} berhasil diplot masuk ke Bin ${plotTargetBin}!`
+      );
       setTimeout(() => setReorderSuccessMsg(null), 3500);
     } catch (err) {
       console.error('Gagal plot pallet ke bin:', err);
@@ -223,17 +424,17 @@ export const BinDetailModal: React.FC<BinDetailModalProps> = ({
     if (!onPlotPendingPalletsBatch && !onPlotPendingPallet) return;
 
     const existingKeys = new Set(
-      activeItems.map((r) => (r.nomorPallet || '').trim().toUpperCase() || r.id)
+      plotTargetActiveItems.map((r) => (r.nomorPallet || '').trim().toUpperCase() || r.id)
     );
     const addedKeys = new Set<string>();
     selectedPendingList.forEach((p) => {
       const key = (p.nomorPallet || '').trim().toUpperCase() || p.id;
       if (!existingKeys.has(key)) addedKeys.add(key);
     });
-    const projectedTotal = uniqueActivePallets + addedKeys.size;
-    if (addedKeys.size > 0 && projectedTotal > maxCap) {
+    const projectedTotal = plotTargetUniqueActive + addedKeys.size;
+    if (addedKeys.size > 0 && projectedTotal > plotTargetMaxCap) {
       setReorderSuccessMsg(
-        `Bin ${upperBin} melebihi kapasitas (${projectedTotal}/${maxCap} Pallet). Kurangi centang atau naikkan kapasitas Bin.`
+        `Bin ${plotTargetBin} melebihi kapasitas (${projectedTotal}/${plotTargetMaxCap} Pallet). Kurangi centang atau naikkan kapasitas Bin.`
       );
       return;
     }
@@ -241,15 +442,15 @@ export const BinDetailModal: React.FC<BinDetailModalProps> = ({
     try {
       setIsBulkPlotting(true);
       if (onPlotPendingPalletsBatch) {
-        await onPlotPendingPalletsBatch(selectedPendingList, upperBin);
+        await onPlotPendingPalletsBatch(selectedPendingList, plotTargetBin);
       } else if (onPlotPendingPallet) {
         for (const p of selectedPendingList) {
-          await onPlotPendingPallet(p, upperBin);
+          await onPlotPendingPallet(p, plotTargetBin);
         }
       }
       setSelectedPendingIds(new Set());
       setReorderSuccessMsg(
-        `${selectedPendingList.length} Pallet berhasil diplot sekaligus ke Bin ${upperBin}!`
+        `${selectedPendingList.length} Pallet berhasil diplot sekaligus ke Bin ${plotTargetBin}!`
       );
       setTimeout(() => setReorderSuccessMsg(null), 3500);
     } catch (err) {
@@ -260,13 +461,13 @@ export const BinDetailModal: React.FC<BinDetailModalProps> = ({
   };
 
   const handleExportBin = () => {
-    exportPalletsToCsv(itemsInBin, `muatan_bin_${binCode.replace('.', '_')}`);
+    exportPalletsToCsv(itemsInBin, `muatan_bin_${activeViewBinCode.replace('.', '_')}`);
   };
 
   const handleDownloadPdf = async () => {
     try {
       setIsDownloadingPdf(true);
-      await downloadBinManifestPdf(binCode, itemsInBin, undefined, resolvedWarehouseLabel);
+      await downloadBinManifestPdf(activeViewBinCode, itemsInBin, undefined, resolvedWarehouseLabel);
     } catch (e) {
       console.error(e);
       setReorderSuccessMsg('Gagal mengunduh PDF Kartu Bin.');
@@ -304,24 +505,24 @@ export const BinDetailModal: React.FC<BinDetailModalProps> = ({
     }
   };
 
-  // Build the direct web scan URL for this bin
+  // Build the direct web scan URL for this bin (or active floor sub-bin)
   const scanUrl = typeof window !== 'undefined'
-    ? `${window.location.origin}${window.location.pathname}?bin=${encodeURIComponent(binCode)}`
-    : `?bin=${binCode}`;
+    ? `${window.location.origin}${window.location.pathname}?bin=${encodeURIComponent(activeViewBinCode)}`
+    : `?bin=${activeViewBinCode}`;
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-xs p-4">
-      <div className="bg-white dark:bg-slate-900 rounded-2xl max-w-3xl w-full border border-slate-200 dark:border-slate-800 shadow-2xl p-6 flex flex-col max-h-[90vh] text-slate-900 dark:text-slate-100">
+      <div className="bg-white dark:bg-slate-900 rounded-2xl max-w-4xl w-full border border-slate-200 dark:border-slate-800 shadow-2xl p-6 flex flex-col max-h-[90vh] text-slate-900 dark:text-slate-100">
         {/* Header */}
-        <div className="flex items-start justify-between pb-4 border-b border-slate-200 dark:border-slate-800 gap-4">
+        <div className="flex items-start justify-between pb-3.5 border-b border-slate-200 dark:border-slate-800 gap-4">
           <div className="flex items-center gap-3">
             <div className="p-2.5 bg-blue-600 text-white rounded-xl shadow-sm">
               <MapPin className="w-6 h-6" />
             </div>
             <div>
-              <div className="flex items-center gap-2">
+              <div className="flex items-center gap-2 flex-wrap">
                 <h3 className="text-xl font-bold font-mono">
-                  Detail Muatan Bin: {binCode}
+                  Detail Muatan Bin: {activeViewBinCode}
                 </h3>
                 <span className="text-xs font-bold font-mono px-2 py-0.5 rounded bg-blue-100 dark:bg-blue-950 text-blue-800 dark:text-blue-300 border border-blue-300 dark:border-blue-900">
                   {resolvedWarehouseLabel}
@@ -336,14 +537,102 @@ export const BinDetailModal: React.FC<BinDetailModalProps> = ({
           <button
             type="button"
             onClick={onClose}
-            className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
+            className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
           >
             <X className="w-5 h-5" />
           </button>
         </div>
 
+        {/* Per-Bin Rule Checkbox: Lokasi Lantai 2 (hanya muncul rule split a / b jika dicentang di Bin ini) */}
+        {onUpdateMasterWarehouse && binWarehouse && (
+          <div className="mt-3 p-3 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/90 dark:bg-slate-800/40 space-y-2.5">
+            <label className="flex items-center justify-between gap-3 cursor-pointer select-none">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <input
+                  type="checkbox"
+                  checked={isSecondFloorEnabled}
+                  onChange={(e) => handleToggleSecondFloor(e.target.checked)}
+                  className="h-4 w-4 rounded border-slate-300 dark:border-slate-600 text-blue-600 focus:ring-blue-500 cursor-pointer shrink-0"
+                />
+                <div className="min-w-0">
+                  <span className="text-xs font-bold text-slate-800 dark:text-slate-100 block">
+                    Aktifkan Lokasi Lantai 2 di Bin {baseBin} ({subBinA} &amp; {subBinB})
+                  </span>
+                  <span className="text-[11px] text-slate-500 dark:text-slate-400 block">
+                    Centang jika pada Bin ini terdapat pallet bertingkat di Lantai 1 ({subBinA}) dan Lantai 2 ({subBinB})
+                  </span>
+                </div>
+              </div>
+              {isSecondFloorEnabled && (
+                <span className="px-2 py-0.5 rounded text-[10px] font-mono font-bold bg-indigo-100 dark:bg-indigo-950 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800 shrink-0">
+                  Lt 2 Aktif
+                </span>
+              )}
+            </label>
+
+            {isSecondFloorEnabled && (
+              <div className="pt-2.5 border-t border-slate-200/80 dark:border-slate-700/80 flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setActiveFloorFilter('all')}
+                    className={`px-2.5 py-1 rounded-lg text-xs font-bold transition-colors cursor-pointer ${
+                      activeFloorFilter === 'all'
+                        ? 'bg-slate-900 dark:bg-white text-white dark:text-slate-900 shadow-xs'
+                        : 'bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300 border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800'
+                    }`}
+                  >
+                    Semua ({uniqueActiveA + uniqueActiveB + unassignedFloorRecords.filter((r) => r.status !== 'OUT').length})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setActiveFloorFilter('a');
+                      setPendingTargetFloor('a');
+                    }}
+                    className={`px-2.5 py-1 rounded-lg text-xs font-mono font-bold transition-colors cursor-pointer ${
+                      activeFloorFilter === 'a'
+                        ? 'bg-blue-600 text-white shadow-xs'
+                        : 'bg-white dark:bg-slate-900 text-blue-700 dark:text-blue-300 border border-blue-200 dark:border-blue-800 hover:bg-blue-50 dark:hover:bg-blue-950/40'
+                    }`}
+                  >
+                    Lt 1 · {subBinA} ({uniqueActiveA}/{capA})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setActiveFloorFilter('b');
+                      setPendingTargetFloor('b');
+                    }}
+                    className={`px-2.5 py-1 rounded-lg text-xs font-mono font-bold transition-colors cursor-pointer ${
+                      activeFloorFilter === 'b'
+                        ? 'bg-indigo-600 text-white shadow-xs'
+                        : 'bg-white dark:bg-slate-900 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800 hover:bg-indigo-50 dark:hover:bg-indigo-950/40'
+                    }`}
+                  >
+                    Lt 2 · {subBinB} ({uniqueActiveB}/{capB})
+                  </button>
+                </div>
+
+                {unassignedFloorRecords.length > 0 && (onUpdateRecord || onUpdateRecordsBatch) && (
+                  <button
+                    type="button"
+                    disabled={updatingFloorId === '__BULK_A__'}
+                    onClick={handleAssignUnmarkedToFloorA}
+                    className="px-2.5 py-1 rounded-lg text-[11px] font-bold bg-amber-100 dark:bg-amber-950/60 hover:bg-amber-200 dark:hover:bg-amber-900/60 text-amber-900 dark:text-amber-200 border border-amber-300 dark:border-amber-800 transition-colors cursor-pointer disabled:opacity-50"
+                  >
+                    {updatingFloorId === '__BULK_A__'
+                      ? 'Menyimpan...'
+                      : `Tandai ${unassignedFloorRecords.length} Pallet "${baseBin}" → ${subBinA} (Lt 1)`}
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+        )}
+
         {/* Top Summary Banner */}
-        <div className="grid grid-cols-1 sm:grid-cols-4 gap-3 my-4">
+        <div className="grid grid-cols-1 sm:grid-cols-4 gap-3 my-3.5">
           <div
             className={`p-3 rounded-xl border ${
               isOver
@@ -355,17 +644,22 @@ export const BinDetailModal: React.FC<BinDetailModalProps> = ({
           >
             <div className="flex items-center justify-between gap-1">
               <div className="text-[11px] font-semibold text-slate-500 uppercase flex items-center gap-1">
-                <Box className="w-3.5 h-3.5 text-blue-600" /> Kapasitas Bin
+                <Box className="w-3.5 h-3.5 text-blue-600" />{' '}
+                {isCombinedSecondFloorView ? 'Total Kapasitas (2 Lt)' : `Kapasitas ${capEditTargetBin}`}
               </div>
               {onUpdateMasterWarehouse && binWarehouse && !isEditingCap && (
                 <button
                   type="button"
                   onClick={() => {
-                    setCapInput(String(maxCap));
+                    setCapInput(String(capEditCurrentVal));
                     setIsEditingCap(true);
                   }}
                   className="p-1 rounded text-slate-400 hover:text-blue-600 hover:bg-white/70 dark:hover:bg-slate-800 cursor-pointer"
-                  title={`Atur kapasitas maksimal khusus Bin ${upperBin}`}
+                  title={
+                    isCombinedSecondFloorView
+                      ? `Atur kapasitas per lantai untuk Bin ${baseBin}`
+                      : `Atur kapasitas maksimal khusus Bin ${capEditTargetBin}`
+                  }
                 >
                   <Edit3 className="w-3.5 h-3.5" />
                 </button>
@@ -400,40 +694,47 @@ export const BinDetailModal: React.FC<BinDetailModalProps> = ({
               )}
             </div>
             {isEditingCap && (
-              <div className="mt-2 pt-2 border-t border-slate-200 dark:border-slate-700 flex items-center gap-1">
-                <input
-                  type="number"
-                  min={1}
-                  max={100}
-                  value={capInput}
-                  onChange={(e) => setCapInput(e.target.value)}
-                  className="w-14 text-xs font-mono font-bold bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-600 rounded px-1.5 py-1"
-                />
-                <button
-                  type="button"
-                  onClick={handleSaveBinCapOverride}
-                  className="p-1 rounded bg-blue-600 text-white hover:bg-blue-700 cursor-pointer"
-                  title="Simpan kapasitas Bin ini"
-                >
-                  <Save className="w-3.5 h-3.5" />
-                </button>
-                {hasBinOverride && (
+              <div className="mt-2 pt-2 border-t border-slate-200 dark:border-slate-700 space-y-1">
+                {isCombinedSecondFloorView && (
+                  <div className="text-[10px] text-slate-500 font-medium">
+                    Maks pallet per lantai ({baseBin}):
+                  </div>
+                )}
+                <div className="flex items-center gap-1">
+                  <input
+                    type="number"
+                    min={1}
+                    max={100}
+                    value={capInput}
+                    onChange={(e) => setCapInput(e.target.value)}
+                    className="w-14 text-xs font-mono font-bold bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-600 rounded px-1.5 py-1"
+                  />
                   <button
                     type="button"
-                    onClick={handleResetBinCapOverride}
-                    className="text-[10px] font-semibold px-1.5 py-1 rounded bg-slate-200 dark:bg-slate-700 text-slate-700 dark:text-slate-200 cursor-pointer"
-                    title="Reset ke aturan sisi default"
+                    onClick={handleSaveBinCapOverride}
+                    className="p-1 rounded bg-blue-600 text-white hover:bg-blue-700 cursor-pointer"
+                    title="Simpan kapasitas Bin ini"
                   >
-                    Default
+                    <Save className="w-3.5 h-3.5" />
                   </button>
-                )}
-                <button
-                  type="button"
-                  onClick={() => setIsEditingCap(false)}
-                  className="p-1 rounded text-slate-400 hover:text-slate-700 cursor-pointer"
-                >
-                  <X className="w-3.5 h-3.5" />
-                </button>
+                  {hasBinOverride && (
+                    <button
+                      type="button"
+                      onClick={handleResetBinCapOverride}
+                      className="text-[10px] font-semibold px-1.5 py-1 rounded bg-slate-200 dark:bg-slate-700 text-slate-700 dark:text-slate-200 cursor-pointer"
+                      title="Reset ke aturan sisi default"
+                    >
+                      Default
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => setIsEditingCap(false)}
+                    className="p-1 rounded text-slate-400 hover:text-slate-700 cursor-pointer"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
               </div>
             )}
             {pickedItems.length > 0 && (
@@ -492,9 +793,35 @@ export const BinDetailModal: React.FC<BinDetailModalProps> = ({
                 Operan Masuk ke {canonicalWhForBin} Menunggu Plot ({pendingIncomingForBinGroup.length} Pallet)
               </span>
               <div className="flex flex-wrap items-center gap-1.5">
-                {uniqueActivePallets >= maxCap && (
+                {isSecondFloorEnabled && (
+                  <div className="inline-flex items-center rounded-md border border-indigo-300 dark:border-indigo-700 bg-white dark:bg-slate-900 p-0.5 mr-1">
+                    <button
+                      type="button"
+                      onClick={() => setPendingTargetFloor('a')}
+                      className={`px-2 py-0.5 rounded text-[10px] font-mono font-bold cursor-pointer ${
+                        pendingTargetFloor === 'a'
+                          ? 'bg-blue-600 text-white'
+                          : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+                      }`}
+                    >
+                      Lt 1 ({subBinA})
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setPendingTargetFloor('b')}
+                      className={`px-2 py-0.5 rounded text-[10px] font-mono font-bold cursor-pointer ${
+                        pendingTargetFloor === 'b'
+                          ? 'bg-indigo-600 text-white'
+                          : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+                      }`}
+                    >
+                      Lt 2 ({subBinB})
+                    </button>
+                  </div>
+                )}
+                {plotTargetUniqueActive >= plotTargetMaxCap && (
                   <span className="text-[10px] font-bold text-rose-600 flex items-center gap-1 mr-1">
-                    <AlertTriangle className="w-3 h-3" /> Bin {upperBin} penuh
+                    <AlertTriangle className="w-3 h-3" /> Bin {plotTargetBin} penuh
                   </span>
                 )}
                 <button
@@ -512,7 +839,7 @@ export const BinDetailModal: React.FC<BinDetailModalProps> = ({
                 >
                   {isBulkPlotting
                     ? 'Menyimpan...'
-                    : `Plot Tercentang ke ${upperBin} (${selectedPendingList.length})`}
+                    : `Plot Tercentang ke ${plotTargetBin} (${selectedPendingList.length})`}
                 </button>
               </div>
             </div>
@@ -555,7 +882,7 @@ export const BinDetailModal: React.FC<BinDetailModalProps> = ({
                         }}
                         className="px-2.5 py-1 rounded-md bg-slate-100 hover:bg-indigo-600 hover:text-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 font-bold text-[10px] shrink-0 disabled:opacity-50 cursor-pointer"
                       >
-                        {plottingId === p.id ? 'Menyimpan...' : `Plot ke ${upperBin}`}
+                        {plottingId === p.id ? 'Menyimpan...' : `Plot ke ${plotTargetBin}`}
                       </button>
                     )}
                   </div>
@@ -603,6 +930,11 @@ export const BinDetailModal: React.FC<BinDetailModalProps> = ({
                       </th>
                     )}
                     <th className="py-2.5 px-3 w-10 text-center">No</th>
+                    {isSecondFloorEnabled && (
+                      <th className="py-2.5 px-2.5 text-center whitespace-nowrap">
+                        Lokasi Lt (a/b)
+                      </th>
+                    )}
                     <th className="py-2.5 px-3">No Pallet</th>
                     <th className="py-2.5 px-3">Kode Item</th>
                     <th className="py-2.5 px-3">Nama Barang</th>
@@ -701,6 +1033,44 @@ export const BinDetailModal: React.FC<BinDetailModalProps> = ({
                         <td className="py-2.5 px-3 text-center font-bold text-slate-500 font-mono">
                           {idx + 1}
                         </td>
+                        {isSecondFloorEnabled && (
+                          <td className="py-2 px-2.5 text-center whitespace-nowrap">
+                            {(() => {
+                              const itemFloor = parseBinCode(item.lokasiBin).floor;
+                              const isBusy = updatingFloorId === item.id;
+                              return (
+                                <div className="inline-flex items-center rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 p-0.5">
+                                  <button
+                                    type="button"
+                                    disabled={!onUpdateRecord || isBusy}
+                                    onClick={() => handleAssignPalletFloor(item, 'a')}
+                                    title={`Set ke Lantai 1 (${subBinA})`}
+                                    className={`px-1.5 py-0.5 rounded text-[10px] font-mono font-bold transition-colors cursor-pointer disabled:opacity-50 ${
+                                      itemFloor === 'a'
+                                        ? 'bg-blue-600 text-white shadow-xs'
+                                        : 'text-slate-600 dark:text-slate-300 hover:bg-blue-50 dark:hover:bg-blue-950/50'
+                                    }`}
+                                  >
+                                    {subBinA}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={!onUpdateRecord || isBusy}
+                                    onClick={() => handleAssignPalletFloor(item, 'b')}
+                                    title={`Set ke Lantai 2 (${subBinB})`}
+                                    className={`px-1.5 py-0.5 rounded text-[10px] font-mono font-bold transition-colors cursor-pointer disabled:opacity-50 ${
+                                      itemFloor === 'b'
+                                        ? 'bg-indigo-600 text-white shadow-xs'
+                                        : 'text-slate-600 dark:text-slate-300 hover:bg-indigo-50 dark:hover:bg-indigo-950/50'
+                                    }`}
+                                  >
+                                    {subBinB}
+                                  </button>
+                                </div>
+                              );
+                            })()}
+                          </td>
+                        )}
                       <td className="py-2.5 px-3 font-mono font-bold text-slate-900 dark:text-white">
                         {(() => {
                           const linkedSj = suratJalanHistory.find(
@@ -861,7 +1231,7 @@ export const BinDetailModal: React.FC<BinDetailModalProps> = ({
         <PrintBinManifestModal
           isOpen={isPrintManifestOpen}
           onClose={() => setIsPrintManifestOpen(false)}
-          binCode={binCode}
+          binCode={activeViewBinCode}
           warehouseLabel={resolvedWarehouseLabel}
           records={itemsInBin}
           masterWarehouses={masterWarehouses}

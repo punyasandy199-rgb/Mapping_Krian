@@ -3,7 +3,8 @@ import {
   resolvePalletWarehouseLocation,
   computePalletStockStatus,
   resolvePalletQcStatus,
-  deriveAsalPacking
+  deriveAsalPacking,
+  normalizeBinCode
 } from '../types/warehouse';
 import {
   formatPalletBatchNumbers,
@@ -71,7 +72,7 @@ export function exportPalletsToCsv(records: PalletRecord[], filenamePrefix = 'da
       escapeCsv(deriveAsalPacking(batchText)),
       escapeCsv(resolvePalletQcStatus(item)),
       escapeCsv(computePalletStockStatus(item)),
-      escapeCsv(item.lokasiBin),
+      escapeCsv(normalizeBinCode(item.lokasiBin)),
       escapeCsv(resolvePalletWarehouseLocation(item)),
       escapeCsv(item.gudangAsal || op1?.dariGudang || '-'),
       escapeCsv(op1 ? `${op1.dariGudang} -> ${op1.keGudang}` : '-'),

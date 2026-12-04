@@ -8,7 +8,8 @@ import {
   countUniqueActivePalletsInBin,
   getBinMaxCapacity,
   mapGroupToCanonicalWarehouse,
-  isPalletPendingBinPlot
+  isPalletPendingBinPlot,
+  normalizeBinCode
 } from '../types/warehouse';
 import { getPalletBatches } from '../utils/batchCalculator';
 import {
@@ -146,7 +147,7 @@ export const SuratJalanReceiveModal: React.FC<SuratJalanReceiveModalProps> = ({
         !isPalletPendingBinPlot(p) &&
         (p.operHistory || []).some((op) => Boolean(op.binBaru));
       if (alreadyReceivedHere && p.lokasiBin) {
-        const clean = p.lokasiBin.trim().toUpperCase();
+        const clean = normalizeBinCode(p.lokasiBin);
         initialMap[p.id] = clean;
         if (!preBins.includes(clean)) preBins.push(clean);
       }

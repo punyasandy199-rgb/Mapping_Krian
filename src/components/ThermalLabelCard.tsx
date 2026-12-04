@@ -2,7 +2,8 @@ import React, { useState } from 'react';
 import {
   PalletRecord,
   DEFAULT_MASTER_WAREHOUSES,
-  resolveBinWarehouseDisplayLabel
+  resolveBinWarehouseDisplayLabel,
+  normalizeBinCode
 } from '../types/warehouse';
 import { BarcodeRenderer } from './BarcodeRenderer';
 import { QrCodeRenderer } from './QrCodeRenderer';
@@ -80,7 +81,7 @@ export const ThermalLabelCard: React.FC<ThermalLabelCardProps> = ({
               })()}
             </div>
             <div className="text-3xl font-black tracking-widest font-mono text-slate-950 mt-0.5">
-              {record.lokasiBin || '5A.1'}
+              {normalizeBinCode(record.lokasiBin) || '5A.01'}
             </div>
           </div>
 
@@ -89,9 +90,9 @@ export const ThermalLabelCard: React.FC<ThermalLabelCardProps> = ({
               value={
                 typeof window !== 'undefined'
                   ? `${window.location.origin}${window.location.pathname}?bin=${encodeURIComponent(
-                      record.lokasiBin || '5A.1'
+                      normalizeBinCode(record.lokasiBin) || '5A.01'
                     )}`
-                  : `?bin=${record.lokasiBin || '5A.1'}`
+                  : `?bin=${normalizeBinCode(record.lokasiBin) || '5A.01'}`
               }
               size={64}
               showLabel={false}

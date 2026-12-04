@@ -25,7 +25,10 @@ import {
   computePalletStockStatus,
   resolvePalletQcStatus,
   deriveAsalPacking,
-  isSukodonoDestination
+  isSukodonoDestination,
+  normalizeBinCode,
+  parseBinCode,
+  expandBinOptionsForWarehouse
 } from '../types/warehouse';
 import { exportPalletsToCsv } from '../utils/exporter';
 import { sortBinRecordsByLoadingOrder } from '../utils/binSorting';
@@ -276,6 +279,7 @@ export const PalletHistoryTable: React.FC<PalletHistoryTableProps> = ({
       }))
     );
     setEditError(null);
+    setIsSavingEdit(false);
   };
 
   // Open Quick Oper Gudang Modal
@@ -307,8 +311,8 @@ export const PalletHistoryTable: React.FC<PalletHistoryTableProps> = ({
     const isoDate = transferTanggal
       ? new Date(transferTanggal).toISOString()
       : new Date().toISOString();
-    const rawBin = transferBinBaru.trim().toUpperCase();
-    const binClean = rawBin && rawBin !== 'BELUM PLOT' ? rawBin : '';
+    const rawBin = normalizeBinCode(transferBinBaru);
+    const binClean = rawBin && rawBin.toUpperCase() !== 'BELUM PLOT' ? rawBin : '';
     const isMovingWarehouse = transferKe !== transferDari;
     const existingHistory = transferRecord.operHistory || [];
     const newEntry: WarehouseTransferEntry = {
@@ -378,8 +382,8 @@ export const PalletHistoryTable: React.FC<PalletHistoryTableProps> = ({
     const isoDate = bulkTransferTanggal
       ? new Date(bulkTransferTanggal).toISOString()
       : new Date().toISOString();
-    const rawBin = bulkTransferBinBaru.trim().toUpperCase();
-    const binClean = rawBin && rawBin !== 'BELUM PLOT' ? rawBin : '';
+    const rawBin = normalizeBinCode(bulkTransferBinBaru);
+    const binClean = rawBin && rawBin.toUpperCase() !== 'BELUM PLOT' ? rawBin : '';
 
     try {
       setIsSavingBulkTransfer(true);
@@ -433,7 +437,7 @@ export const PalletHistoryTable: React.FC<PalletHistoryTableProps> = ({
     setEditError(null);
 
     const noPalletClean = (editingRecord.nomorPallet || '').trim().toUpperCase();
-    const binClean = (editingRecord.lokasiBin || '').trim().toUpperCase();
+    const binClean = normalizeBinCode(editingRecord.lokasiBin || '');
     const namaClean = (editingRecord.namaBarang || '').trim();
     const kodeClean = (editingRecord.kodeItem || '').trim().toUpperCase();
     const qtyNum = Number(editingRecord.qtyPallet);
@@ -486,7 +490,8 @@ export const PalletHistoryTable: React.FC<PalletHistoryTableProps> = ({
     const firstBatch = cleanedBatches[0];
     const originalRecord = records.find((r) => r.id === editingRecord.id);
     const binChanged =
-      originalRecord && originalRecord.lokasiBin.toUpperCase() !== binClean;
+      originalRecord &&
+      normalizeBinCode(originalRecord.lokasiBin).toUpperCase() !== binClean.toUpperCase();
 
     const cleanedOperHistory: WarehouseTransferEntry[] = editOperHistory
       .filter((op) => (op.dariGudang || '').trim() || (op.keGudang || '').trim())
@@ -494,7 +499,7 @@ export const PalletHistoryTable: React.FC<PalletHistoryTableProps> = ({
         dariGudang: (op.dariGudang || '').trim() || 'SJA 3 (SJA Sukodono)',
         keGudang: (op.keGudang || '').trim() || 'Gd Krian',
         tanggalOper: op.tanggalOper || new Date().toISOString(),
-        ...(op.binBaru?.trim() ? { binBaru: op.binBaru.trim().toUpperCase() } : {}),
+        ...(op.binBaru?.trim() ? { binBaru: normalizeBinCode(op.binBaru) } : {}),
         ...(op.petugas?.trim() ? { petugas: op.petugas.trim() } : {}),
         ...(op.catatan?.trim() ? { catatan: op.catatan.trim() } : {})
       }));
@@ -511,7 +516,7 @@ export const PalletHistoryTable: React.FC<PalletHistoryTableProps> = ({
       if ((originalRecord.nomorPallet || '').toUpperCase() !== noPalletClean) changedFields.push('No. Pallet');
       if (resolvePalletQcStatus(originalRecord) !== resolvePalletQcStatus(editingRecord)) changedFields.push('Status');
       if ((originalRecord.lokasiGudang || '') !== resolvedGudang) changedFields.push('Gudang');
-      if ((originalRecord.lokasiBin || '').toUpperCase() !== binClean) changedFields.push('Bin');
+      if (normalizeBinCode(originalRecord.lokasiBin).toUpperCase() !== binClean.toUpperCase()) changedFields.push('Bin');
       if ((originalRecord.namaBarang || '') !== namaClean || (originalRecord.kodeItem || '').toUpperCase() !== kodeClean) {
         changedFields.push('Barang');
       }
@@ -534,7 +539,7 @@ export const PalletHistoryTable: React.FC<PalletHistoryTableProps> = ({
       nomorPallet: noPalletClean,
       statusQc: resolvePalletQcStatus(editingRecord),
       lokasiBin: binClean,
-      pendingBinPlot: binClean === 'BELUM PLOT',
+      pendingBinPlot: binClean.toUpperCase() === 'BELUM PLOT',
       lokasiGudang: resolvedGudang,
       ...(editingRecord.gudangAsal?.trim()
         ? { gudangAsal: editingRecord.gudangAsal.trim() }
@@ -2148,7 +2153,10 @@ export const PalletHistoryTable: React.FC<PalletHistoryTableProps> = ({
               </div>
               <button
                 type="button"
-                onClick={() => setEditingRecord(null)}
+                onClick={() => {
+                  setIsSavingEdit(false);
+                  setEditingRecord(null);
+                }}
                 className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
               >
                 <X className="w-5 h-5" />
@@ -2212,13 +2220,24 @@ export const PalletHistoryTable: React.FC<PalletHistoryTableProps> = ({
                     type="text"
                     required
                     value={editingRecord.lokasiBin}
-                    onChange={(e) =>
+                    onChange={(e) => {
+                      const formatted = e.target.value
+                        .toUpperCase()
+                        .replace(/(\.\d+)([AB])$/, (_, num, fl) => `${num}${fl.toLowerCase()}`);
                       setEditingRecord({
                         ...editingRecord,
-                        lokasiBin: e.target.value.toUpperCase()
-                      })
-                    }
-                    placeholder="Contoh: 5A.1"
+                        lokasiBin: formatted
+                      });
+                    }}
+                    onBlur={() => {
+                      if (editingRecord.lokasiBin.trim()) {
+                        setEditingRecord({
+                          ...editingRecord,
+                          lokasiBin: normalizeBinCode(editingRecord.lokasiBin)
+                        });
+                      }
+                    }}
+                    placeholder="Contoh: 5A.01 atau 5A.01a"
                     className="w-full font-mono font-extrabold text-blue-700 dark:text-blue-300 bg-slate-50 dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-lg px-3 py-2"
                   />
                 </div>
@@ -2228,13 +2247,13 @@ export const PalletHistoryTable: React.FC<PalletHistoryTableProps> = ({
                     Pilih Cepat Lokasi Bin
                   </label>
                   <select
-                    value={editingRecord.lokasiBin || ''}
+                    value={normalizeBinCode(editingRecord.lokasiBin || '')}
                     onChange={(e) => {
                       if (e.target.value) {
                         setEditingRecord({
                           ...editingRecord,
                           lokasiBin: e.target.value,
-                          pendingBinPlot: e.target.value === 'BELUM PLOT'
+                          pendingBinPlot: e.target.value.toUpperCase() === 'BELUM PLOT'
                         });
                       }
                     }}
@@ -2244,23 +2263,25 @@ export const PalletHistoryTable: React.FC<PalletHistoryTableProps> = ({
                     {getWarehouseBinGroups(editingRecord.lokasiGudang).map(({ wh, cfg }) => (
                       <React.Fragment key={wh.id}>
                         <optgroup label={`${wh.namaGudang} Kiri (${cfg.leftPrefix}) · Maks ${cfg.leftMaxPalletsPerBin}`}>
-                          {cfg.slotsA.map((b) => {
-                            const used = binUniqueCountMap.get(b) || 0;
+                          {expandBinOptionsForWarehouse(cfg.slotsA, wh).map((b) => {
+                            const used = binUniqueCountMap.get(b.toUpperCase()) || 0;
                             const cap = getBinMaxCapacity(b, wh);
+                            const fl = parseBinCode(b).floor;
                             return (
                               <option key={b} value={b}>
-                                Bin {b} ({used}/{cap})
+                                Bin {b}{fl === 'a' ? ' [Lt 1]' : fl === 'b' ? ' [Lt 2]' : ''} ({used}/{cap})
                               </option>
                             );
                           })}
                         </optgroup>
                         <optgroup label={`${wh.namaGudang} Kanan (${cfg.rightPrefix}) · Maks ${cfg.rightMaxPalletsPerBin}`}>
-                          {cfg.slotsB.map((b) => {
-                            const used = binUniqueCountMap.get(b) || 0;
+                          {expandBinOptionsForWarehouse(cfg.slotsB, wh).map((b) => {
+                            const used = binUniqueCountMap.get(b.toUpperCase()) || 0;
                             const cap = getBinMaxCapacity(b, wh);
+                            const fl = parseBinCode(b).floor;
                             return (
                               <option key={b} value={b}>
-                                Bin {b} ({used}/{cap})
+                                Bin {b}{fl === 'a' ? ' [Lt 1]' : fl === 'b' ? ' [Lt 2]' : ''} ({used}/{cap})
                               </option>
                             );
                           })}
@@ -2766,8 +2787,10 @@ export const PalletHistoryTable: React.FC<PalletHistoryTableProps> = ({
               <div className="pt-3 border-t border-slate-200 dark:border-slate-800 flex items-center justify-end gap-2">
                 <button
                   type="button"
-                  onClick={() => setEditingRecord(null)}
-                  disabled={isSavingEdit}
+                  onClick={() => {
+                    setIsSavingEdit(false);
+                    setEditingRecord(null);
+                  }}
                   className="px-4 py-2 rounded-lg text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 font-semibold cursor-pointer"
                 >
                   Batal

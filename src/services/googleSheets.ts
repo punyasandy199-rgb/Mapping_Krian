@@ -17,7 +17,8 @@ import {
   resolvePalletWarehouseLocation,
   computePalletStockStatus,
   resolvePalletQcStatus,
-  deriveAsalPacking
+  deriveAsalPacking,
+  normalizeBinCode
 } from '../types/warehouse';
 import {
   calculateBatchBoxCount,
@@ -590,7 +591,7 @@ export function buildPalletSheetRows(
         entry.noBatch,
         entry.boxAwal,
         entry.boxAkhir,
-        r.lokasiBin || '-',
+        normalizeBinCode(r.lokasiBin) || '-',
         lokasiGudang,
         gudangAsal,
         op1Text,
@@ -837,7 +838,7 @@ export function buildRekapStokSheetRows(
       existing.inPallets += 1;
       existing.inBox += qty;
       existing.inKg += qty * perBox;
-      if (r.lokasiBin) existing.bins.add(r.lokasiBin.trim().toUpperCase());
+      if (r.lokasiBin) existing.bins.add(normalizeBinCode(r.lokasiBin).toUpperCase());
     }
     map.set(key, existing);
   });
@@ -1845,7 +1846,7 @@ export function parsePalletRecordsFromSheetValues(
       boxAwal: batchEntry.boxAwal,
       boxAkhir: batchEntry.boxAkhir,
       batches: [batchEntry],
-      lokasiBin: isPendingPlot ? 'BELUM PLOT' : sBin,
+      lokasiBin: isPendingPlot ? 'BELUM PLOT' : normalizeBinCode(sBin),
       ...(isPendingPlot ? { pendingBinPlot: true } : {}),
       ...(sLokasiGudang && sLokasiGudang !== '-' ? { lokasiGudang: sLokasiGudang } : {}),
       ...(sGudangAsal && sGudangAsal !== '-' ? { gudangAsal: sGudangAsal } : {}),
@@ -1997,7 +1998,7 @@ export function compareSystemWithSheetRows(
   records.forEach((r) => {
     sysById.set(r.id, r);
     if (r.barcodeNumber) sysByBarcode.set(normVal(r.barcodeNumber), r);
-    const comp = `${normVal(r.nomorPallet)}|${normVal(r.kodeItem)}|${normVal(r.lokasiBin)}`;
+    const comp = `${normVal(r.nomorPallet)}|${normVal(r.kodeItem)}|${normVal(normalizeBinCode(r.lokasiBin))}`;
     if (!sysByComposite.has(comp)) sysByComposite.set(comp, r);
   });
 
@@ -2061,7 +2062,7 @@ export function compareSystemWithSheetRows(
     const sSpp = get(idxSpp);
     const sPo = get(idxPo);
 
-    const comp = `${normVal(sPallet)}|${normVal(sKode)}|${normVal(sBin)}`;
+    const comp = `${normVal(sPallet)}|${normVal(sKode)}|${normVal(normalizeBinCode(sBin))}`;
     const matchedSys =
       (sId && sysById.get(sId)) ||
       (sBarcode && sysByBarcode.get(normVal(sBarcode))) ||
@@ -2085,7 +2086,7 @@ export function compareSystemWithSheetRows(
         noBatch: sBatch || '-',
         boxAwal: sBoxAwal || '',
         boxAkhir: sBoxAkhir || '',
-        lokasiBin: sBin || '5A.1',
+        lokasiBin: normalizeBinCode(sBin) || '5A.01',
         ...(sLokasiGudang ? { lokasiGudang: sLokasiGudang } : {}),
         statusQc: parsedQc,
         keterangan: sKet,
@@ -2201,8 +2202,14 @@ export function compareSystemWithSheetRows(
         `Status Stok: Sistem ${expectedStockStatus} ≠ Sheet ${firstSheet.sStockStatus || '-'}`
       );
     }
-    if (sheetGroup.some((sr) => normVal(sr.sBin) !== normVal(matchedSys.lokasiBin))) {
-      rowDiffs.push(`Bin: Sistem ${matchedSys.lokasiBin} ≠ Sheet ${firstSheet.sBin}`);
+    if (
+      sheetGroup.some(
+        (sr) => normVal(normalizeBinCode(sr.sBin)) !== normVal(normalizeBinCode(matchedSys.lokasiBin))
+      )
+    ) {
+      rowDiffs.push(
+        `Bin: Sistem ${normalizeBinCode(matchedSys.lokasiBin)} ≠ Sheet ${normalizeBinCode(firstSheet.sBin)}`
+      );
     }
     if (
       idxLokasiGudang >= 0 &&

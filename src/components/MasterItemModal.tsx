@@ -10,7 +10,8 @@ import {
   SuratJalanRecord,
   WarehouseLocationGroup,
   WAREHOUSE_LOCATION_GROUPS,
-  COMMON_UNITS
+  COMMON_UNITS,
+  normalizeBinCode
 } from '../types/warehouse';
 import {
   Database,
@@ -862,10 +863,10 @@ export const MasterItemModal: React.FC<MasterItemModalProps> = ({
   };
 
   const handleAddBinOverride = () => {
-    const binKey = whOverrideBinInput.trim().toUpperCase();
+    const binKey = normalizeBinCode(whOverrideBinInput);
     const capNum = parseInt(whOverrideCapInput, 10);
     if (!binKey) {
-      setWhError('Masukkan nomor Bin terlebih dahulu (contoh: 5A.1 atau 5B.2).');
+      setWhError('Masukkan nomor Bin terlebih dahulu (contoh: 5A.01 atau 5B.02).');
       return;
     }
     if (isNaN(capNum) || capNum < 1 || capNum > 100) {
@@ -928,9 +929,13 @@ export const MasterItemModal: React.FC<MasterItemModalProps> = ({
     };
 
     if (editingWarehouseId && onUpdateMasterWarehouse) {
+      const existingWh = masterWarehouses.find((w) => w.id === editingWarehouseId);
       onUpdateMasterWarehouse({
         id: editingWarehouseId,
-        ...payload
+        ...payload,
+        ...(existingWh?.binSecondFloorEnabled
+          ? { binSecondFloorEnabled: existingWh.binSecondFloorEnabled }
+          : {})
       });
     } else if (onAddMasterWarehouse) {
       onAddMasterWarehouse(payload);

@@ -542,7 +542,7 @@ export const LocationPortalView: React.FC<LocationPortalViewProps> = ({
                               Rak Kiri
                             </span>
                             <span className="text-xs font-mono font-extrabold text-white">
-                              {rackCfg.leftPrefix}.1 – {rackCfg.leftPrefix}.{rackCfg.leftCount}
+                              {rackCfg.leftPrefix}.01 – {rackCfg.leftPrefix}.{String(rackCfg.leftCount).padStart(2, '0')}
                             </span>
                           </div>
                           <div className="rounded-xl bg-white/12 border border-white/20 px-3 py-2">
@@ -550,7 +550,7 @@ export const LocationPortalView: React.FC<LocationPortalViewProps> = ({
                               Rak Kanan
                             </span>
                             <span className="text-xs font-mono font-extrabold text-white">
-                              {rackCfg.rightPrefix}.1 – {rackCfg.rightPrefix}.{rackCfg.rightCount}
+                              {rackCfg.rightPrefix}.01 – {rackCfg.rightPrefix}.{String(rackCfg.rightCount).padStart(2, '0')}
                             </span>
                           </div>
                         </div>

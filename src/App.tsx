@@ -30,7 +30,10 @@ import {
   resolvePalletQcStatus,
   isSukodonoDestination,
   isPalletPendingBinPlot,
-  isRecordInWarehouse
+  isRecordInWarehouse,
+  normalizeBinCode,
+  normalizePalletRecordBin,
+  matchesBinCode
 } from './types/warehouse';
 import { PalletInputForm } from './components/PalletInputForm';
 import { BarcodeResultsView } from './components/BarcodeResultsView';
@@ -130,7 +133,10 @@ import {
   subscribeToPoRequests,
   savePoRequestsList,
   PalletRecoverySnapshot,
-  savePalletRecoverySnapshotCloud
+  savePalletRecoverySnapshotCloud,
+  mergePendingPalletWrites,
+  flushPendingPalletWrites,
+  isFirestoreWriteQuotaCoolingDown
 } from './services/firebase';
 import {
   PlusCircle,
@@ -516,7 +522,7 @@ function loadSavedRecords(): PalletRecord[] {
           if (cleaned.length !== parsed.length) {
             localStorage.setItem(key, JSON.stringify(cleaned));
           }
-          return cleaned;
+          return cleaned.map(normalizePalletRecordBin);
         }
       }
     }
@@ -550,12 +556,12 @@ function loadSavedMasterWarehouses(): MasterWarehouse[] {
 }
 
 export default function App() {
-  // Scan-Only Isolated Bin Mode saat URL berisi ?bin=5A.1
+  // Scan-Only Isolated Bin Mode saat URL berisi ?bin=5A.1 atau ?bin=5A.01a
   const [scanOnlyBin, setScanOnlyBin] = useState<string | null>(() => {
     try {
       const searchParams = new URLSearchParams(window.location.search);
       const binParam = searchParams.get('bin');
-      return binParam ? binParam.trim().toUpperCase() : null;
+      return binParam ? normalizeBinCode(binParam) : null;
     } catch {
       return null;
     }
@@ -967,11 +973,18 @@ export default function App() {
         const cleanRecords = cloudRecords.filter(
           (r) => r && r.id && !String(r.id).startsWith('demo-')
         );
-        setRecords(cleanRecords);
+        setRecords(mergePendingPalletWrites(cleanRecords).map(normalizePalletRecordBin));
         setIsCloudConnected(true);
       },
       (error) => console.warn('Real-time pallet listener:', error)
     );
+
+    // Flush any queued local pallet writes once daily Firestore write quota is available
+    const pendingFlushTimer = window.setTimeout(() => {
+      if (!isFirestoreWriteQuotaCoolingDown()) {
+        flushPendingPalletWrites().catch(() => {});
+      }
+    }, 4000);
 
     // 2. Subscribe to Master Items (direct reconciliation, no stale prev accumulation)
     const unsubscribeMaster = subscribeToMasterItems((cloudMaster) => {
@@ -1028,18 +1041,9 @@ export default function App() {
     // 9b. Subscribe to Monitoring Permintaan PO SJA 3
     const unsubscribePoRequests = subscribeToPoRequests((cloudPos) => {
       if (Array.isArray(cloudPos)) {
-        const { normalized, changedCount } = normalizePoNumbersPerSiteAndYear(cloudPos);
+        const { normalized } = normalizePoNumbersPerSiteAndYear(cloudPos);
         poRequestsRef.current = normalized;
         setPoRequests(normalized);
-        if (changedCount > 0) {
-          const sig = normalized.map((p) => `${p.id}:${p.noPo}`).join('|');
-          if (lastAutoNormalizedPoSigRef.current !== sig) {
-            lastAutoNormalizedPoSigRef.current = sig;
-            savePoRequestsList(normalized).catch((err) => {
-              console.error('Failed to persist normalized PO numbers:', err);
-            });
-          }
-        }
       }
     });
 
@@ -1084,6 +1088,7 @@ export default function App() {
     });
 
     return () => {
+      window.clearTimeout(pendingFlushTimer);
       unsubscribeMeta();
       unsubscribeRecords();
       unsubscribeMaster();
@@ -1217,7 +1222,9 @@ export default function App() {
           const latestSig = computeRecordsSignature(latestRecords);
           if (latestSig === lastAutoSnapshotSigRef.current) return;
           lastAutoSnapshotSigRef.current = latestSig;
-          captureRecoverySnapshot(latestRecords, 'Simpan Terakhir', true).catch(() => {});
+          // Auto-snapshots save locally (0 Firestore writes) to protect daily free write quota;
+          // cloud snapshots still run explicitly before delete/clear actions and manual triggers.
+          captureRecoverySnapshot(latestRecords, 'Simpan Terakhir', false).catch(() => {});
         }, 3000);
         return () => window.clearTimeout(timer);
       }
@@ -1600,12 +1607,13 @@ export default function App() {
 
   const handleImportFromGoogleSheet = async (extraRecords: PalletRecord[]) => {
     if (!extraRecords || extraRecords.length === 0) return;
+    const normalizedExtra = extraRecords.map(normalizePalletRecordBin);
     setRecords((prev) => {
       const existingIds = new Set(prev.map((r) => r.id));
-      const newItems = extraRecords.filter((r) => !existingIds.has(r.id));
+      const newItems = normalizedExtra.filter((r) => !existingIds.has(r.id));
       return [...newItems, ...prev];
     });
-    await savePalletRecordsBatch(extraRecords);
+    await savePalletRecordsBatch(normalizedExtra);
     setLocalMutationVersion((v) => v + 1);
   };
 
@@ -2518,8 +2526,19 @@ export default function App() {
   };
 
   const handleOpenBinDetail = (binCode: string) => {
-    setSelectedBinForModal(binCode.toUpperCase());
+    setSelectedBinForModal(normalizeBinCode(binCode));
     setIsBinModalOpen(true);
+  };
+
+  // Race Firestore write with a short timeout so slow/offline WebChannel never freezes UI buttons ("Menyimpan...")
+  const awaitCloudSync = async (task: Promise<unknown>, label: string, timeoutMs = 2500) => {
+    const safeTask = task.catch((err) => {
+      console.error(`Gagal sinkronisasi cloud (${label}):`, err);
+    });
+    await Promise.race([
+      safeTask,
+      new Promise<void>((resolve) => window.setTimeout(resolve, timeoutMs))
+    ]);
   };
 
   const handleFormSubmit = (rows: PalletRowInput[], lokasiBin: string) => {
@@ -2595,7 +2614,7 @@ export default function App() {
         batchAwal: boxAwalVal,
         batchAkhir: boxAkhirVal,
         batches: allBatches,
-        lokasiBin: lokasiBin.trim().toUpperCase(),
+        lokasiBin: normalizeBinCode(lokasiBin),
         lokasiGudang: canonicalWarehouse,
         gudangAsal: canonicalWarehouse,
         keterangan: row.keterangan?.trim() || '',
@@ -2610,7 +2629,7 @@ export default function App() {
       batchId,
       nomorPallet: palletList[0] || 'PLT-01',
       nomorPalletList: palletList,
-      lokasiBin: lokasiBin.trim().toUpperCase(),
+      lokasiBin: normalizeBinCode(lokasiBin),
       submittedAt: now.toISOString(),
       items: newPalletRecords,
       totalQty,
@@ -2629,6 +2648,7 @@ export default function App() {
   const handleUpdateRecord = async (updatedRecord: PalletRecord) => {
     const stampedRecord: PalletRecord = {
       ...updatedRecord,
+      lokasiBin: normalizeBinCode(updatedRecord.lokasiBin),
       updatedAt: new Date().toISOString(),
       lastUpdateAction: updatedRecord.lastUpdateAction || 'Edit Data Pallet'
     };
@@ -2649,13 +2669,43 @@ export default function App() {
         totalQty: nextItems.reduce((sum, i) => sum + (Number(i.qtyPallet) || 0), 0)
       };
     });
-    await updatePalletRecord(stampedRecord);
     setLocalMutationVersion((v) => v + 1);
+    await awaitCloudSync(updatePalletRecord(stampedRecord), 'updatePalletRecord');
+  };
+
+  const handleUpdateRecordsBatch = async (updatedList: PalletRecord[]) => {
+    if (!updatedList || updatedList.length === 0) return;
+    const nowIso = new Date().toISOString();
+    const stampedRecords: PalletRecord[] = updatedList.map((rec) => ({
+      ...rec,
+      lokasiBin: normalizeBinCode(rec.lokasiBin),
+      updatedAt: nowIso,
+      lastUpdateAction: rec.lastUpdateAction || 'Edit Data Pallet'
+    }));
+    const stampedMap = new Map(stampedRecords.map((r) => [r.id, r]));
+
+    setRecords((prev) => prev.map((r) => stampedMap.get(r.id) || r));
+    setCurrentBatch((prev) => {
+      if (!prev) return prev;
+      const hasMatch = prev.items.some((i) => stampedMap.has(i.id));
+      if (!hasMatch) return prev;
+      const nextItems = prev.items.map((i) => stampedMap.get(i.id) || i);
+      return {
+        ...prev,
+        items: nextItems,
+        totalQty: nextItems.reduce((sum, i) => sum + (Number(i.qtyPallet) || 0), 0)
+      };
+    });
+    setLocalMutationVersion((v) => v + 1);
+    await awaitCloudSync(
+      Promise.all(stampedRecords.map((r) => updatePalletRecord(r).catch(() => undefined))),
+      'updateRecordsBatch'
+    );
   };
 
   const handlePlotPendingPallet = async (record: PalletRecord, targetBin: string) => {
-    const cleanBin = targetBin.trim().toUpperCase();
-    if (!cleanBin || cleanBin === 'BELUM PLOT') return;
+    const cleanBin = normalizeBinCode(targetBin);
+    if (!cleanBin || cleanBin.toUpperCase() === 'BELUM PLOT') return;
     await handleUpdateRecord({
       ...record,
       lokasiBin: cleanBin,
@@ -2666,8 +2716,8 @@ export default function App() {
   };
 
   const handlePlotPendingPalletsBatch = async (recordsToPlot: PalletRecord[], targetBin: string) => {
-    const cleanBin = targetBin.trim().toUpperCase();
-    if (!cleanBin || cleanBin === 'BELUM PLOT' || recordsToPlot.length === 0) return;
+    const cleanBin = normalizeBinCode(targetBin);
+    if (!cleanBin || cleanBin.toUpperCase() === 'BELUM PLOT' || recordsToPlot.length === 0) return;
     const nowIso = new Date().toISOString();
     const stampedRecords: PalletRecord[] = recordsToPlot.map((record) => ({
       ...record,
@@ -2691,9 +2741,11 @@ export default function App() {
         totalQty: nextItems.reduce((sum, i) => sum + (Number(i.qtyPallet) || 0), 0)
       };
     });
-
-    await Promise.all(stampedRecords.map((r) => updatePalletRecord(r)));
     setLocalMutationVersion((v) => v + 1);
+    await awaitCloudSync(
+      Promise.all(stampedRecords.map((r) => updatePalletRecord(r).catch(() => undefined))),
+      'plotPendingPalletsBatch'
+    );
   };
 
   const handleAllocateSuratJalanPalletsToBins = async ({
@@ -2712,7 +2764,7 @@ export default function App() {
     const cleanWarehouse =
       mapGroupToCanonicalWarehouse(targetWarehouse) || targetWarehouse.trim();
     const allocMap = new Map(
-      allocations.map((a) => [a.pallet.id, a.targetBin.trim().toUpperCase()])
+      allocations.map((a) => [a.pallet.id, normalizeBinCode(a.targetBin)])
     );
     const receiveNoteTag = `Terima via QR SJ ${suratJalan.noSuratJalan}`;
 
@@ -2764,10 +2816,13 @@ export default function App() {
     const updatedMap = new Map(updatedRecordsList.map((u) => [u.id, u]));
     setRecords((prev) => prev.map((r) => updatedMap.get(r.id) || r));
 
-    await Promise.all(
-      updatedRecordsList.map((p) => updatePalletRecord(p).catch(() => undefined))
-    );
     setLocalMutationVersion((v) => v + 1);
+    await awaitCloudSync(
+      Promise.all(
+        updatedRecordsList.map((p) => updatePalletRecord(p).catch(() => undefined))
+      ),
+      'allocateSuratJalanPalletsToBins'
+    );
   };
 
   const handleReorderPallets = async (orderedPallets: PalletRecord[]) => {
@@ -2789,9 +2844,8 @@ export default function App() {
           : r;
       })
     );
-
-    await updatePalletsBinOrder(updates);
     setLocalMutationVersion((v) => v + 1);
+    await awaitCloudSync(updatePalletsBinOrder(updates), 'updatePalletsBinOrder');
   };
 
   const handleDeleteRecord = (id: string) => {
@@ -2877,9 +2931,9 @@ export default function App() {
     restoredRecords: PalletRecord[],
     mode: 'merge' | 'replace'
   ) => {
-    const cleanIncoming = (restoredRecords || []).filter(
-      (r) => r && r.id && !String(r.id).startsWith('demo-')
-    );
+    const cleanIncoming = (restoredRecords || [])
+      .filter((r) => r && r.id && !String(r.id).startsWith('demo-'))
+      .map(normalizePalletRecordBin);
     if (cleanIncoming.length === 0) return;
 
     if (mode === 'replace') {
@@ -2937,12 +2991,11 @@ export default function App() {
       })
     );
 
-    try {
-      await updatePalletsOutbound(palletIds, destination, petugas);
-      setLocalMutationVersion((v) => v + 1);
-    } catch (err) {
-      console.error('Failed to update outbound in Firestore:', err);
-    }
+    setLocalMutationVersion((v) => v + 1);
+    await awaitCloudSync(
+      updatePalletsOutbound(palletIds, destination, petugas),
+      'updatePalletsOutbound'
+    );
   };
 
   const handleRestoreOutbound = async (palletIds: string[]) => {
@@ -2964,12 +3017,8 @@ export default function App() {
       })
     );
 
-    try {
-      await restorePalletsToBin(palletIds);
-      setLocalMutationVersion((v) => v + 1);
-    } catch (err) {
-      console.error('Failed to restore outbound pallets in Firestore:', err);
-    }
+    setLocalMutationVersion((v) => v + 1);
+    await awaitCloudSync(restorePalletsToBin(palletIds), 'restorePalletsToBin');
   };
 
   const handleImportBackupData = (
@@ -2983,8 +3032,9 @@ export default function App() {
         seedMasterItems(newMaster).catch(() => {});
       }
       if (newRecords) {
-        setRecords(newRecords);
-        savePalletRecordsBatch(newRecords).catch(() => {});
+        const normalizedNewRecords = newRecords.map(normalizePalletRecordBin);
+        setRecords(normalizedNewRecords);
+        savePalletRecordsBatch(normalizedNewRecords).catch(() => {});
       }
     } else {
       if (newMaster && newMaster.length > 0) {
@@ -3003,10 +3053,11 @@ export default function App() {
       }
 
       if (newRecords && newRecords.length > 0) {
+        const normalizedNewRecords = newRecords.map(normalizePalletRecordBin);
         setRecords((prev) => {
           const existingBarcodes = new Set(prev.map((r) => r.barcodeNumber));
           const combined = [...prev];
-          newRecords.forEach((rec) => {
+          normalizedNewRecords.forEach((rec) => {
             if (!existingBarcodes.has(rec.barcodeNumber)) {
               combined.push(rec);
               existingBarcodes.add(rec.barcodeNumber);
@@ -3014,7 +3065,7 @@ export default function App() {
           });
           return combined;
         });
-        savePalletRecordsBatch(newRecords).catch(() => {});
+        savePalletRecordsBatch(normalizedNewRecords).catch(() => {});
       }
     }
     if (newRecords && newRecords.length > 0) {
@@ -3041,9 +3092,11 @@ export default function App() {
     ? records.filter((r) => isRecordInWarehouse(r, activeWarehouse, masterWarehouses)).length
     : records.length;
 
-  const notesCheckCount = records.filter(
-    (r) => (r.keterangan || '').trim().length > 0
-  ).length;
+  const notesCheckCount = (
+    activeWarehouse
+      ? records.filter((r) => isRecordInWarehouse(r, activeWarehouse, masterWarehouses))
+      : records
+  ).filter((r) => (r.keterangan || '').trim().length > 0).length;
 
   const todayUpdatedCount = (() => {
     const now = new Date();
@@ -3208,8 +3261,8 @@ export default function App() {
       masterWarehouses,
       activeWarehouse
     );
-    const binOnlyRecords = records.filter(
-      (r) => (r.lokasiBin || '').trim().toUpperCase() === scanOnlyBin
+    const binOnlyRecords = records.filter((r) =>
+      matchesBinCode(r.lokasiBin, scanOnlyBin, true)
     );
 
     const handleExitScanMode = () => {
@@ -3348,7 +3401,7 @@ export default function App() {
   const tabTitles: Record<typeof activeTab, { title: string; subtitle: string }> = {
     input: {
       title: 'Penginputan data IC',
-      subtitle: `Entri 1-8 baris pallet, scan otomatis, alokasi Bin ${activeRackConfig.leftPrefix}.1 s/d ${activeRackConfig.rightPrefix}.${activeRackConfig.rightCount}`
+      subtitle: `Entri pallet otomatis mengikuti kapasitas Bin, scan otomatis, alokasi Bin ${activeRackConfig.leftPrefix}.01 s/d ${activeRackConfig.rightPrefix}.${String(activeRackConfig.rightCount).padStart(2, '0')}`
     },
     results: {
       title: 'Hasil Barcode Pallet Terbit',
@@ -3363,8 +3416,8 @@ export default function App() {
       subtitle: `Visualisasi tata letak rak ${activeRackConfig.leftPrefix} dan ${activeRackConfig.rightPrefix} dengan status isi real-time`
     },
     notes_check: {
-      title: 'Tasklist Pallet Problem',
-      subtitle: 'Daftar pallet dengan catatan problem / kendala untuk ditindaklanjuti & diedit langsung'
+      title: `Tasklist Pallet Problem ${activeWarehouse.namaGudang}`,
+      subtitle: `Daftar pallet problem khusus area ${activeWarehouse.namaGudang} (${activeWarehouse.locationGroup}) untuk ditindaklanjuti & diedit langsung`
     },
     update_monitor: {
       title: 'Monitoring Update Pallet Harian',
@@ -4040,6 +4093,8 @@ export default function App() {
             <PalletNotesCheckView
               records={records}
               masterItems={masterItems}
+              activeWarehouse={activeWarehouse}
+              masterWarehouses={masterWarehouses}
               onUpdateRecord={handleUpdateRecord}
             />
           )}
@@ -4278,10 +4333,12 @@ export default function App() {
         onRestoreOutbound={handleRestoreOutbound}
         onPlotPendingPallet={handlePlotPendingPallet}
         onPlotPendingPalletsBatch={handlePlotPendingPalletsBatch}
+        onUpdateRecord={handleUpdateRecord}
+        onUpdateRecordsBatch={handleUpdateRecordsBatch}
         onUpdateMasterWarehouse={handleUpdateMasterWarehouse}
         onPrintManifest={(binCode: string) => {
           setIsBinModalOpen(false);
-          setSelectedBinForModal(binCode);
+          setSelectedBinForModal(normalizeBinCode(binCode));
           setIsPrintManifestOpen(true);
         }}
       />

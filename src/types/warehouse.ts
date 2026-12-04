@@ -82,6 +82,7 @@ export interface MasterWarehouse {
   leftMaxPalletsPerBin?: number; // Maksimal isi pallet per 1 Bin sisi kiri (default 8)
   rightMaxPalletsPerBin?: number; // Maksimal isi pallet per 1 Bin sisi kanan (default 6)
   binCapacityOverrides?: Record<string, number>; // Aturan khusus kapasitas pallet per nomor Bin, mis: { '5A.1': 10 }
+  binSecondFloorEnabled?: Record<string, boolean>; // Aturan centang per-Bin untuk lokasi Lantai 2 (a & b), mis: { '5A.1': true } -> 5A.01a & 5A.01b
   keterangan?: string;
 }
 
@@ -606,8 +607,14 @@ export function getWarehouseRackSlots(warehouse?: MasterWarehouse | null): Wareh
   const leftMaxPalletsPerBin = Math.max(1, Math.min(100, Number(warehouse?.leftMaxPalletsPerBin) || 8));
   const rightMaxPalletsPerBin = Math.max(1, Math.min(100, Number(warehouse?.rightMaxPalletsPerBin) || 6));
 
-  const slotsA = Array.from({ length: leftCount }, (_, i) => `${leftPrefix}.${i + 1}`);
-  const slotsB = Array.from({ length: rightCount }, (_, i) => `${rightPrefix}.${i + 1}`);
+  const slotsA = Array.from(
+    { length: leftCount },
+    (_, i) => `${leftPrefix}.${String(i + 1).padStart(2, '0')}`
+  );
+  const slotsB = Array.from(
+    { length: rightCount },
+    (_, i) => `${rightPrefix}.${String(i + 1).padStart(2, '0')}`
+  );
   const slotsBPrimary = slotsB.slice(0, primaryCount);
 
   return {
@@ -632,28 +639,172 @@ export function isPalletPendingBinPlot(
   return Boolean(record.pendingBinPlot) || (record.lokasiBin || '').trim().toUpperCase() === 'BELUM PLOT';
 }
 
+export interface ParsedBinCode {
+  raw: string;
+  baseBin: string; // e.g. '5A.01', '1A.05'
+  prefix: string; // e.g. '5A'
+  slotNum: number | null; // e.g. 1
+  floor: 'a' | 'b' | null; // 'a' = Lt 1, 'b' = Lt 2, null = standard single-floor bin
+  canonicalCode: string; // e.g. '5A.01a', '5A.01b', or '5A.01'
+}
+
+export function parseBinCode(binCode?: string | null): ParsedBinCode {
+  const raw = (binCode || '').trim();
+  if (!raw) {
+    return { raw: '', baseBin: '', prefix: '', slotNum: null, floor: null, canonicalCode: '' };
+  }
+  const upper = raw.toUpperCase();
+  if (upper === 'BELUM PLOT') {
+    return {
+      raw,
+      baseBin: 'BELUM PLOT',
+      prefix: '',
+      slotNum: null,
+      floor: null,
+      canonicalCode: 'BELUM PLOT'
+    };
+  }
+  const dotMatch = raw.match(/^([A-Za-z0-9_-]+)\.0*(\d+)([aAbB])?$/);
+  if (dotMatch) {
+    const prefix = dotMatch[1].toUpperCase();
+    const slotNum = parseInt(dotMatch[2], 10);
+    const paddedNum = String(slotNum).padStart(2, '0');
+    const floorRaw = dotMatch[3] ? (dotMatch[3].toLowerCase() as 'a' | 'b') : null;
+    const baseBin = `${prefix}.${paddedNum}`;
+    const canonicalCode = floorRaw ? `${baseBin}${floorRaw}` : baseBin;
+    return { raw, baseBin, prefix, slotNum, floor: floorRaw, canonicalCode };
+  }
+  return {
+    raw,
+    baseBin: upper,
+    prefix: upper.split(/[.\s-]+/)[0] || '',
+    slotNum: null,
+    floor: null,
+    canonicalCode: upper
+  };
+}
+
+export function normalizeBinCode(binCode?: string | null): string {
+  return parseBinCode(binCode).canonicalCode;
+}
+
+export function getBaseBinCode(binCode?: string | null): string {
+  return parseBinCode(binCode).baseBin;
+}
+
+export function normalizePalletRecordBin(record: PalletRecord): PalletRecord {
+  if (!record) return record;
+  const nextBin = normalizeBinCode(record.lokasiBin);
+  const hasOperBinChange =
+    Array.isArray(record.operHistory) &&
+    record.operHistory.some((op) => op.binBaru && normalizeBinCode(op.binBaru) !== op.binBaru);
+  if (nextBin === record.lokasiBin && !hasOperBinChange) {
+    return record;
+  }
+  return {
+    ...record,
+    lokasiBin: nextBin,
+    ...(hasOperBinChange && record.operHistory
+      ? {
+          operHistory: record.operHistory.map((op) =>
+            op.binBaru ? { ...op, binBaru: normalizeBinCode(op.binBaru) } : op
+          )
+        }
+      : {})
+  };
+}
+
+export function formatSubBinCode(binCode: string, floor: 'a' | 'b'): string {
+  const parsed = parseBinCode(binCode);
+  if (!parsed.baseBin || parsed.baseBin === 'BELUM PLOT') return parsed.baseBin;
+  if (parsed.prefix && parsed.slotNum !== null) {
+    return `${parsed.prefix}.${String(parsed.slotNum).padStart(2, '0')}${floor}`;
+  }
+  return `${parsed.baseBin}${floor}`;
+}
+
+export function isBinSecondFloorEnabled(
+  binCode: string,
+  warehouse?: MasterWarehouse | null
+): boolean {
+  const map = warehouse?.binSecondFloorEnabled;
+  if (!map || !binCode) return false;
+  const baseBin = getBaseBinCode(binCode);
+  if (!baseBin) return false;
+  if (map[baseBin] === true) return true;
+  const matchedKey = Object.keys(map).find(
+    (k) => getBaseBinCode(k) === baseBin
+  );
+  return matchedKey ? Boolean(map[matchedKey]) : false;
+}
+
+export function matchesBinCode(
+  recordBin: string | undefined | null,
+  targetBin: string,
+  includeSubLevelsIfBase: boolean = false
+): boolean {
+  const target = parseBinCode(targetBin);
+  const rec = parseBinCode(recordBin);
+  if (!target.baseBin || !rec.baseBin) return false;
+  if (target.floor) {
+    return rec.canonicalCode.toUpperCase() === target.canonicalCode.toUpperCase();
+  }
+  if (includeSubLevelsIfBase) {
+    return rec.baseBin === target.baseBin;
+  }
+  return rec.canonicalCode.toUpperCase() === target.canonicalCode.toUpperCase();
+}
+
+export function expandBinOptionsForWarehouse(
+  slots: string[],
+  warehouse?: MasterWarehouse | null
+): string[] {
+  const result: string[] = [];
+  slots.forEach((slot) => {
+    if (isBinSecondFloorEnabled(slot, warehouse)) {
+      result.push(formatSubBinCode(slot, 'a'), formatSubBinCode(slot, 'b'));
+    } else {
+      result.push(slot);
+    }
+  });
+  return result;
+}
+
 export function getBinMaxCapacity(
   binCode: string,
   warehouse?: MasterWarehouse | null
 ): number {
-  const upperBin = (binCode || '').trim().toUpperCase();
+  const parsed = parseBinCode(binCode);
+  const canonicalUpper = parsed.canonicalCode.toUpperCase();
+  const baseUpper = parsed.baseBin.toUpperCase();
   const overrides = warehouse?.binCapacityOverrides;
-  if (overrides && upperBin) {
-    const exact = overrides[upperBin];
+  if (overrides && canonicalUpper) {
+    // 1. Exact override match (e.g. '5A.01A', '5A.01B', or '5A.1')
+    const exact = overrides[canonicalUpper];
     if (typeof exact === 'number' && Number.isFinite(exact) && exact > 0) {
       return Math.floor(exact);
     }
-    const caseInsensitiveKey = Object.keys(overrides).find(
-      (k) => k.trim().toUpperCase() === upperBin
+    const exactKey = Object.keys(overrides).find(
+      (k) => normalizeBinCode(k).toUpperCase() === canonicalUpper
     );
-    if (caseInsensitiveKey) {
-      const val = Number(overrides[caseInsensitiveKey]);
+    if (exactKey) {
+      const val = Number(overrides[exactKey]);
       if (Number.isFinite(val) && val > 0) return Math.floor(val);
+    }
+    // 2. Fallback to base bin override (e.g. '5A.1' applies to '5A.01a' & '5A.01b')
+    if (baseUpper && baseUpper !== canonicalUpper) {
+      const baseKey = Object.keys(overrides).find(
+        (k) => normalizeBinCode(k).toUpperCase() === baseUpper
+      );
+      if (baseKey) {
+        const val = Number(overrides[baseKey]);
+        if (Number.isFinite(val) && val > 0) return Math.floor(val);
+      }
     }
   }
 
   const cfg = getWarehouseRackSlots(warehouse);
-  const prefix = upperBin.split('.')[0];
+  const prefix = parsed.prefix || baseUpper.split('.')[0];
   if (prefix && prefix === cfg.rightPrefix) {
     return cfg.rightMaxPalletsPerBin;
   }
@@ -668,14 +819,15 @@ export function getBinMaxCapacity(
 
 export function countUniqueActivePalletsInBin(
   records: PalletRecord[],
-  binCode: string
+  binCode: string,
+  includeSubLevelsIfBase: boolean = false
 ): number {
-  const upperBin = (binCode || '').trim().toUpperCase();
-  if (!upperBin || upperBin === 'BELUM PLOT') return 0;
+  const target = parseBinCode(binCode);
+  if (!target.baseBin || target.baseBin === 'BELUM PLOT') return 0;
   const set = new Set<string>();
   records.forEach((r) => {
     if (r.status === 'OUT' || isPalletPendingBinPlot(r)) return;
-    if ((r.lokasiBin || '').trim().toUpperCase() === upperBin) {
+    if (matchesBinCode(r.lokasiBin, binCode, includeSubLevelsIfBase)) {
       const key = (r.nomorPallet || '').trim().toUpperCase() || r.id;
       set.add(key);
     }
@@ -735,7 +887,7 @@ export function resolveBinWarehouseDisplayLabel(
   const recordWithWh = binRecords.find(
     (r) =>
       Boolean(r.lokasiGudang && r.lokasiGudang.trim()) &&
-      (!upperBin || (r.lokasiBin || '').trim().toUpperCase() === upperBin)
+      (!upperBin || matchesBinCode(r.lokasiBin, upperBin, true))
   ) || binRecords.find((r) => Boolean(r.lokasiGudang && r.lokasiGudang.trim()));
 
   if (recordWithWh?.lokasiGudang) {

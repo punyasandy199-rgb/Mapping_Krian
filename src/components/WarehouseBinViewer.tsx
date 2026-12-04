@@ -7,7 +7,13 @@ import {
   getBinMaxCapacity,
   isPalletPendingBinPlot,
   resolvePalletWarehouseLocation,
-  mapGroupToCanonicalWarehouse
+  mapGroupToCanonicalWarehouse,
+  normalizeBinCode,
+  getBaseBinCode,
+  formatSubBinCode,
+  isBinSecondFloorEnabled,
+  parseBinCode,
+  expandBinOptionsForWarehouse
 } from '../types/warehouse';
 import { sortBinRecordsByLoadingOrder } from '../utils/binSorting';
 import {
@@ -58,16 +64,32 @@ export const WarehouseBinViewer: React.FC<WarehouseBinViewerProps> = ({
     setBulkPlotBin(rackConfig.slotsA[0] || '');
   }, [activeWarehouse?.id, rackConfig.slotsA]);
 
-  // Group records by bin location (exclude pendingBinPlot so empty bin counts stay clean)
+  // Group records by BASE bin location so pallets in 5A.01a / 5A.01b appear under slot 5A.1 on Denah
   const binMap = useMemo(() => {
     const map = new Map<string, PalletRecord[]>();
     records.forEach((record) => {
       if (isPalletPendingBinPlot(record)) return;
-      const code = (record.lokasiBin || '').toUpperCase();
-      if (!code || code === 'BELUM PLOT') return;
-      const existing = map.get(code) || [];
+      const raw = normalizeBinCode(record.lokasiBin || '');
+      if (!raw || raw.toUpperCase() === 'BELUM PLOT') return;
+      const baseKey = getBaseBinCode(raw).toUpperCase();
+      const existing = map.get(baseKey) || [];
       existing.push(record);
-      map.set(code, existing);
+      map.set(baseKey, existing);
+    });
+    return map;
+  }, [records]);
+
+  // Exact sub-bin map (keyed by normalized uppercase code, e.g. '5A.01A', '5A.01B', '5A.1')
+  const exactBinRecordsMap = useMemo(() => {
+    const map = new Map<string, PalletRecord[]>();
+    records.forEach((record) => {
+      if (isPalletPendingBinPlot(record)) return;
+      const raw = normalizeBinCode(record.lokasiBin || '');
+      if (!raw || raw.toUpperCase() === 'BELUM PLOT') return;
+      const key = raw.toUpperCase();
+      const existing = map.get(key) || [];
+      existing.push(record);
+      map.set(key, existing);
     });
     return map;
   }, [records]);
@@ -85,6 +107,29 @@ export const WarehouseBinViewer: React.FC<WarehouseBinViewerProps> = ({
     return counts;
   }, [binMap]);
 
+  const exactBinUniqueCountMap = useMemo(() => {
+    const counts = new Map<string, number>();
+    exactBinRecordsMap.forEach((list, binCode) => {
+      const unique = new Set<string>();
+      list.forEach((r) => {
+        if (r.status === 'OUT') return;
+        unique.add((r.nomorPallet || '').trim().toUpperCase() || r.id);
+      });
+      counts.set(binCode, unique.size);
+    });
+    return counts;
+  }, [exactBinRecordsMap]);
+
+  const expandedPlotSlotsA = useMemo(
+    () => expandBinOptionsForWarehouse(rackConfig.slotsA, activeWarehouse),
+    [rackConfig.slotsA, activeWarehouse]
+  );
+
+  const expandedPlotSlotsB = useMemo(
+    () => expandBinOptionsForWarehouse(rackConfig.slotsB, activeWarehouse),
+    [rackConfig.slotsB, activeWarehouse]
+  );
+
   // Operan masuk yang ditujukan ke gudang ini dan belum diplot ke nomor Bin
   const pendingIncomingPallets = useMemo(() => {
     return records.filter((r) => {
@@ -94,7 +139,9 @@ export const WarehouseBinViewer: React.FC<WarehouseBinViewerProps> = ({
     });
   }, [records, masterWarehouses, activeCanonicalWh]);
 
-  const effectiveBulkBin = (bulkPlotBin || rackConfig.slotsA[0] || '').trim().toUpperCase();
+  const effectiveBulkBin = normalizeBinCode(
+    bulkPlotBin || expandedPlotSlotsA[0] || rackConfig.slotsA[0] || ''
+  );
 
   const togglePendingSelection = (id: string) => {
     setSelectedPendingIds((prev) => {
@@ -128,7 +175,7 @@ export const WarehouseBinViewer: React.FC<WarehouseBinViewerProps> = ({
     if (!onPlotPendingPalletsBatch && !onPlotPendingPallet) return;
 
     const existingUniqueInBin = new Set(
-      (binMap.get(effectiveBulkBin) || [])
+      (exactBinRecordsMap.get(effectiveBulkBin.toUpperCase()) || [])
         .filter((r) => r.status !== 'OUT')
         .map((r) => (r.nomorPallet || '').trim().toUpperCase() || r.id)
     );
@@ -171,10 +218,10 @@ export const WarehouseBinViewer: React.FC<WarehouseBinViewerProps> = ({
   const handleConfirmPlotBin = async (pallet: PalletRecord) => {
     if (!onPlotPendingPallet) return;
     const chosenBin = effectiveBulkBin;
-    if (!chosenBin || chosenBin === 'BELUM PLOT') return;
-    const currentCount = binUniqueCountMap.get(chosenBin) || 0;
+    if (!chosenBin || chosenBin.toUpperCase() === 'BELUM PLOT') return;
+    const currentCount = exactBinUniqueCountMap.get(chosenBin.toUpperCase()) || 0;
     const maxCap = getBinMaxCapacity(chosenBin, activeWarehouse);
-    const samePalletAlreadyInBin = (binMap.get(chosenBin) || []).some(
+    const samePalletAlreadyInBin = (exactBinRecordsMap.get(chosenBin.toUpperCase()) || []).some(
       (r) =>
         r.status !== 'OUT' &&
         (r.nomorPallet || '').trim().toUpperCase() === (pallet.nomorPallet || '').trim().toUpperCase()
@@ -307,25 +354,37 @@ export const WarehouseBinViewer: React.FC<WarehouseBinViewerProps> = ({
                   className="font-mono text-xs font-bold bg-slate-50 dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-lg px-2.5 py-1.5 text-slate-900 dark:text-slate-100"
                 >
                   <optgroup label={`Sisi Kiri (${rackConfig.leftPrefix}) · Maks ${rackConfig.leftMaxPalletsPerBin} Pallet`}>
-                    {rackConfig.slotsA.map((slot) => {
-                      const used = binUniqueCountMap.get(slot) || 0;
+                    {expandedPlotSlotsA.map((slot) => {
+                      const used = exactBinUniqueCountMap.get(slot.toUpperCase()) || 0;
                       const cap = getBinMaxCapacity(slot, activeWarehouse);
                       const full = used >= cap;
+                      const floorTag =
+                        parseBinCode(slot).floor === 'a'
+                          ? ' [Lt 1]'
+                          : parseBinCode(slot).floor === 'b'
+                          ? ' [Lt 2]'
+                          : '';
                       return (
                         <option key={slot} value={slot}>
-                          Bin {slot} ({used}/{cap} Pallet){full ? ' [PENUH]' : ''}
+                          Bin {slot}{floorTag} ({used}/{cap} Pallet){full ? ' [PENUH]' : ''}
                         </option>
                       );
                     })}
                   </optgroup>
                   <optgroup label={`Sisi Kanan (${rackConfig.rightPrefix}) · Maks ${rackConfig.rightMaxPalletsPerBin} Pallet`}>
-                    {rackConfig.slotsB.map((slot) => {
-                      const used = binUniqueCountMap.get(slot) || 0;
+                    {expandedPlotSlotsB.map((slot) => {
+                      const used = exactBinUniqueCountMap.get(slot.toUpperCase()) || 0;
                       const cap = getBinMaxCapacity(slot, activeWarehouse);
                       const full = used >= cap;
+                      const floorTag =
+                        parseBinCode(slot).floor === 'a'
+                          ? ' [Lt 1]'
+                          : parseBinCode(slot).floor === 'b'
+                          ? ' [Lt 2]'
+                          : '';
                       return (
                         <option key={slot} value={slot}>
-                          Bin {slot} ({used}/{cap} Pallet){full ? ' [PENUH]' : ''}
+                          Bin {slot}{floorTag} ({used}/{cap} Pallet){full ? ' [PENUH]' : ''}
                         </option>
                       );
                     })}
@@ -463,7 +522,7 @@ export const WarehouseBinViewer: React.FC<WarehouseBinViewerProps> = ({
               ? 'bg-purple-600 text-white border-purple-600'
               : 'bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300 border-slate-300 dark:border-slate-700 hover:bg-slate-50'
           }`}
-          title={`Tampilkan ${rackConfig.primaryCount} slot utama (${rackConfig.rightPrefix}.1–${rackConfig.rightPrefix}.${rackConfig.primaryCount}) atau seluruh ${rackConfig.rightCount} slot`}
+          title={`Tampilkan ${rackConfig.primaryCount} slot utama (${rackConfig.rightPrefix}.01–${rackConfig.rightPrefix}.${String(rackConfig.primaryCount).padStart(2, '0')}) atau seluruh ${rackConfig.rightCount} slot`}
         >
           {showAllBSlots
             ? `Mode Sisi B: Seluruh ${rackConfig.rightCount} Slot`
@@ -500,8 +559,9 @@ export const WarehouseBinViewer: React.FC<WarehouseBinViewerProps> = ({
         <div className="space-y-3 max-h-[68vh] overflow-y-auto pr-1">
           {displayedIndices.map((index) => {
             const rowNumber = index + 1;
-            const slotA = rackConfig.slotsA[index] || `${rackConfig.leftPrefix}.${rowNumber}`;
-            const candidateB = `${rackConfig.rightPrefix}.${rowNumber}`;
+            const paddedRow = String(rowNumber).padStart(2, '0');
+            const slotA = rackConfig.slotsA[index] || `${rackConfig.leftPrefix}.${paddedRow}`;
+            const candidateB = `${rackConfig.rightPrefix}.${paddedRow}`;
             const hasItemsInB = (binMap.get(candidateB)?.length || 0) > 0;
             const slotB =
               rowNumber <= rackConfig.primaryCount || showAllBSlots || hasItemsInB
@@ -511,18 +571,41 @@ export const WarehouseBinViewer: React.FC<WarehouseBinViewerProps> = ({
             const itemsA = binMap.get(slotA) || [];
             const activeA = itemsA.filter((r) => r.status !== 'OUT');
             const uniqueA = binUniqueCountMap.get(slotA) || 0;
-            const maxCapA = getBinMaxCapacity(slotA, activeWarehouse);
-            const isOverA = uniqueA > maxCapA;
-            const isFullA = uniqueA === maxCapA;
+            const hasLt2A =
+              isBinSecondFloorEnabled(slotA, activeWarehouse) ||
+              itemsA.some((r) => Boolean(parseBinCode(r.lokasiBin).floor));
+            const subA1 = formatSubBinCode(slotA, 'a');
+            const subA2 = formatSubBinCode(slotA, 'b');
+            const cntA1 = exactBinUniqueCountMap.get(subA1.toUpperCase()) || 0;
+            const cntA2 = exactBinUniqueCountMap.get(subA2.toUpperCase()) || 0;
+            const capA1 = getBinMaxCapacity(subA1, activeWarehouse);
+            const capA2 = getBinMaxCapacity(subA2, activeWarehouse);
+            const maxCapA = hasLt2A ? capA1 + capA2 : getBinMaxCapacity(slotA, activeWarehouse);
+            const isOverA = hasLt2A ? cntA1 > capA1 || cntA2 > capA2 : uniqueA > maxCapA;
+            const isFullA = uniqueA >= maxCapA && !isOverA;
             const isFilledA = activeA.length > 0;
             const isSelectedA = selectedBin === slotA;
 
             const itemsB = slotB ? binMap.get(slotB) || [] : [];
             const activeB = itemsB.filter((r) => r.status !== 'OUT');
             const uniqueB = slotB ? binUniqueCountMap.get(slotB) || 0 : 0;
-            const maxCapB = slotB ? getBinMaxCapacity(slotB, activeWarehouse) : rackConfig.rightMaxPalletsPerBin;
-            const isOverB = uniqueB > maxCapB;
-            const isFullB = uniqueB === maxCapB;
+            const hasLt2B = slotB
+              ? isBinSecondFloorEnabled(slotB, activeWarehouse) ||
+                itemsB.some((r) => Boolean(parseBinCode(r.lokasiBin).floor))
+              : false;
+            const subB1 = slotB ? formatSubBinCode(slotB, 'a') : '';
+            const subB2 = slotB ? formatSubBinCode(slotB, 'b') : '';
+            const cntB1 = subB1 ? exactBinUniqueCountMap.get(subB1.toUpperCase()) || 0 : 0;
+            const cntB2 = subB2 ? exactBinUniqueCountMap.get(subB2.toUpperCase()) || 0 : 0;
+            const capB1 = subB1 ? getBinMaxCapacity(subB1, activeWarehouse) : rackConfig.rightMaxPalletsPerBin;
+            const capB2 = subB2 ? getBinMaxCapacity(subB2, activeWarehouse) : rackConfig.rightMaxPalletsPerBin;
+            const maxCapB = slotB
+              ? hasLt2B
+                ? capB1 + capB2
+                : getBinMaxCapacity(slotB, activeWarehouse)
+              : rackConfig.rightMaxPalletsPerBin;
+            const isOverB = hasLt2B ? cntB1 > capB1 || cntB2 > capB2 : uniqueB > maxCapB;
+            const isFullB = uniqueB >= maxCapB && !isOverB;
             const isFilledB = activeB.length > 0;
             const isSelectedB = selectedBin === slotB;
 
@@ -549,9 +632,16 @@ export const WarehouseBinViewer: React.FC<WarehouseBinViewerProps> = ({
                   }`}
                 >
                   <div className="flex items-center justify-between gap-1 text-xs font-mono">
-                    <span className="font-black text-sm text-slate-900 dark:text-white">
-                      {slotA}
-                    </span>
+                    <div className="flex items-center gap-1.5 flex-wrap">
+                      <span className="font-black text-sm text-slate-900 dark:text-white">
+                        {slotA}
+                      </span>
+                      {hasLt2A && (
+                        <span className="text-[9px] font-sans font-bold px-1.5 py-0.5 rounded bg-indigo-100 dark:bg-indigo-950 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800">
+                          Lt 1 &amp; 2
+                        </span>
+                      )}
+                    </div>
                     {isFilledA ? (
                       <span
                         className={`text-[10px] font-bold px-2 py-0.5 rounded flex items-center gap-1 ${
@@ -573,6 +663,17 @@ export const WarehouseBinViewer: React.FC<WarehouseBinViewerProps> = ({
                       <span className="text-[10px] text-slate-400">0/{maxCapA} Kosong</span>
                     )}
                   </div>
+
+                  {hasLt2A && (
+                    <div className="mt-1.5 flex flex-wrap items-center gap-1.5 text-[10px] font-mono">
+                      <span className="px-1.5 py-0.5 rounded bg-blue-50 dark:bg-blue-950/50 text-blue-700 dark:text-blue-300 border border-blue-200/80 dark:border-blue-800">
+                        {subA1}: <strong>{cntA1}/{capA1}</strong>
+                      </span>
+                      <span className="px-1.5 py-0.5 rounded bg-purple-50 dark:bg-purple-950/50 text-purple-700 dark:text-purple-300 border border-purple-200/80 dark:border-purple-800">
+                        {subA2}: <strong>{cntA2}/{capA2}</strong>
+                      </span>
+                    </div>
+                  )}
 
                   {isFilledA ? (
                     <div className="mt-1.5 pt-1.5 border-t border-emerald-200/60 dark:border-emerald-900 text-[11px]">
@@ -624,13 +725,18 @@ export const WarehouseBinViewer: React.FC<WarehouseBinViewerProps> = ({
                     }`}
                   >
                     <div className="flex items-center justify-between gap-1 text-xs font-mono">
-                      <div className="flex items-center gap-1.5">
+                      <div className="flex items-center gap-1.5 flex-wrap">
                         <span className="font-black text-sm text-slate-900 dark:text-white">
                           {slotB}
                         </span>
                         {rowNumber <= rackConfig.primaryCount && (
                           <span className="text-[9px] font-bold px-1.5 py-0.2 rounded bg-purple-100 dark:bg-purple-950 text-purple-700 dark:text-purple-300">
                             Utama
+                          </span>
+                        )}
+                        {hasLt2B && (
+                          <span className="text-[9px] font-sans font-bold px-1.5 py-0.5 rounded bg-indigo-100 dark:bg-indigo-950 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800">
+                            Lt 1 &amp; 2
                           </span>
                         )}
                       </div>
@@ -656,6 +762,17 @@ export const WarehouseBinViewer: React.FC<WarehouseBinViewerProps> = ({
                       )}
                     </div>
 
+                    {hasLt2B && (
+                      <div className="mt-1.5 flex flex-wrap items-center gap-1.5 text-[10px] font-mono">
+                        <span className="px-1.5 py-0.5 rounded bg-blue-50 dark:bg-blue-950/50 text-blue-700 dark:text-blue-300 border border-blue-200/80 dark:border-blue-800">
+                          {subB1}: <strong>{cntB1}/{capB1}</strong>
+                        </span>
+                        <span className="px-1.5 py-0.5 rounded bg-purple-50 dark:bg-purple-950/50 text-purple-700 dark:text-purple-300 border border-purple-200/80 dark:border-purple-800">
+                          {subB2}: <strong>{cntB2}/{capB2}</strong>
+                        </span>
+                      </div>
+                    )}
+
                     {isFilledB ? (
                       <div className="mt-1.5 pt-1.5 border-t border-emerald-200/60 dark:border-emerald-900 text-[11px]">
                         <div className="flex items-center gap-1.5">
@@ -679,17 +796,17 @@ export const WarehouseBinViewer: React.FC<WarehouseBinViewerProps> = ({
                 ) : (
                   <div
                     onClick={() => {
-                      const dynamicSlot = `${rackConfig.rightPrefix}.${rowNumber}`;
+                      const dynamicSlot = `${rackConfig.rightPrefix}.${paddedRow}`;
                       setSelectedBin(dynamicSlot);
                       if (onSelectBin) onSelectBin(dynamicSlot);
                     }}
                     className="col-span-5 sm:col-span-5 p-3 rounded-xl border border-dashed border-slate-300 dark:border-slate-800 bg-slate-100/50 dark:bg-slate-900/20 hover:bg-slate-100 dark:hover:bg-slate-900/40 cursor-pointer flex items-center justify-between text-slate-400 text-center transition-colors"
                   >
                     <span className="text-xs font-mono font-semibold text-slate-500">
-                      {rackConfig.rightPrefix}.{rowNumber}
+                      {rackConfig.rightPrefix}.{paddedRow}
                     </span>
                     <span className="text-[10px] font-mono italic">
-                      + Buka Slot {rackConfig.rightPrefix}.{rowNumber} (Maks {maxCapB})
+                      + Buka Slot {rackConfig.rightPrefix}.{paddedRow} (Maks {maxCapB})
                     </span>
                   </div>
                 )}
@@ -740,6 +857,17 @@ export const WarehouseBinViewer: React.FC<WarehouseBinViewerProps> = ({
                       >
                         {item.nomorPallet}
                       </span>
+                      {parseBinCode(item.lokasiBin).floor && (
+                        <span
+                          className={`text-[9px] font-mono font-bold px-1.5 py-0.5 rounded border ${
+                            parseBinCode(item.lokasiBin).floor === 'b'
+                              ? 'bg-purple-100 dark:bg-purple-950 text-purple-800 dark:text-purple-200 border-purple-300 dark:border-purple-800'
+                              : 'bg-blue-100 dark:bg-blue-950 text-blue-800 dark:text-blue-200 border-blue-300 dark:border-blue-800'
+                          }`}
+                        >
+                          {normalizeBinCode(item.lokasiBin)}
+                        </span>
+                      )}
                       {item.status === 'OUT' && (
                         <span className="text-[9px] font-sans font-bold px-1.5 py-0.2 bg-amber-100 text-amber-800 rounded border border-amber-300">
                           OUT: {item.tujuanPengambilan || 'Diambil'}

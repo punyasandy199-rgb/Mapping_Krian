@@ -1,9 +1,14 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
 import {
   PalletRecord,
   PalletBatchEntry,
   MasterItem,
-  COMMON_UNITS
+  MasterWarehouse,
+  DEFAULT_MASTER_WAREHOUSES,
+  COMMON_UNITS,
+  isRecordInWarehouse,
+  isRecordInWarehouseArea,
+  normalizeBinCode
 } from '../types/warehouse';
 import { calculateBatchBoxCount, getPalletBatches } from '../utils/batchCalculator';
 import {
@@ -25,16 +30,23 @@ import {
 interface PalletNotesCheckViewProps {
   records: PalletRecord[];
   masterItems: MasterItem[];
+  activeWarehouse?: MasterWarehouse | null;
+  masterWarehouses?: MasterWarehouse[];
   onUpdateRecord: (updated: PalletRecord) => Promise<void> | void;
 }
 
 export const PalletNotesCheckView: React.FC<PalletNotesCheckViewProps> = ({
   records,
   masterItems,
+  activeWarehouse = null,
+  masterWarehouses = DEFAULT_MASTER_WAREHOUSES,
   onUpdateRecord
 }) => {
   const [searchTerm, setSearchTerm] = useState('');
   const [statusFilter, setStatusFilter] = useState<'ALL' | 'IN' | 'OUT'>('ALL');
+  const [selectedWarehouseFilter, setSelectedWarehouseFilter] = useState<string>(
+    activeWarehouse?.id || 'AREA_ALL'
+  );
   const [editingRecord, setEditingRecord] = useState<PalletRecord | null>(null);
   const [editBatches, setEditBatches] = useState<PalletBatchEntry[]>([]);
   const [editError, setEditError] = useState<string | null>(null);
@@ -43,12 +55,39 @@ export const PalletNotesCheckView: React.FC<PalletNotesCheckViewProps> = ({
   const [resolvingId, setResolvingId] = useState<string | null>(null);
   const [markResolvedOnSave, setMarkResolvedOnSave] = useState<boolean>(true);
 
-  // Filter strictly pallets that have non-empty "keterangan" (Keterangan / Catatan)
+  useEffect(() => {
+    setSelectedWarehouseFilter(activeWarehouse?.id || 'AREA_ALL');
+  }, [activeWarehouse?.id]);
+
+  const areaWarehouses = useMemo(() => {
+    if (!activeWarehouse) return masterWarehouses;
+    return masterWarehouses
+      .filter((w) => w.locationGroup === activeWarehouse.locationGroup)
+      .sort((a, b) =>
+        (a.namaGudang || a.kodeGudang).localeCompare(b.namaGudang || b.kodeGudang, undefined, {
+          numeric: true
+        })
+      );
+  }, [activeWarehouse, masterWarehouses]);
+
+  const warehouseScopedRecords = useMemo(() => {
+    if (!activeWarehouse) return records;
+    if (selectedWarehouseFilter === 'AREA_ALL') {
+      return records.filter((r) =>
+        isRecordInWarehouseArea(r, activeWarehouse.locationGroup, masterWarehouses)
+      );
+    }
+    const targetWh =
+      areaWarehouses.find((w) => w.id === selectedWarehouseFilter) || activeWarehouse;
+    return records.filter((r) => isRecordInWarehouse(r, targetWh, masterWarehouses));
+  }, [records, activeWarehouse, selectedWarehouseFilter, areaWarehouses, masterWarehouses]);
+
+  // Filter strictly pallets within active warehouse/area that have non-empty "keterangan" (Keterangan / Catatan)
   const flaggedRecords = useMemo(() => {
-    return records
+    return warehouseScopedRecords
       .filter((r) => (r.keterangan || '').trim().length > 0)
       .sort((a, b) => new Date(b.submittedAt).getTime() - new Date(a.submittedAt).getTime());
-  }, [records]);
+  }, [warehouseScopedRecords]);
 
   const filteredRecords = useMemo(() => {
     const q = searchTerm.toLowerCase().trim();
@@ -132,7 +171,7 @@ export const PalletNotesCheckView: React.FC<PalletNotesCheckViewProps> = ({
     setEditError(null);
 
     const noPalletClean = (editingRecord.nomorPallet || '').trim().toUpperCase();
-    const binClean = (editingRecord.lokasiBin || '').trim().toUpperCase();
+    const binClean = normalizeBinCode(editingRecord.lokasiBin);
     const namaClean = (editingRecord.namaBarang || '').trim();
     const kodeClean = (editingRecord.kodeItem || '').trim().toUpperCase();
     const qtyNum = Number(editingRecord.qtyPallet);
@@ -181,7 +220,8 @@ export const PalletNotesCheckView: React.FC<PalletNotesCheckViewProps> = ({
     const firstBatch = cleanedBatches[0];
     const originalRecord = records.find((r) => r.id === editingRecord.id);
     const binChanged =
-      originalRecord && originalRecord.lokasiBin.toUpperCase() !== binClean;
+      originalRecord &&
+      normalizeBinCode(originalRecord.lokasiBin).toUpperCase() !== binClean.toUpperCase();
 
     const updated: PalletRecord = {
       ...editingRecord,
@@ -269,7 +309,10 @@ export const PalletNotesCheckView: React.FC<PalletNotesCheckViewProps> = ({
           <div>
             <h2 className="text-base font-bold text-slate-900 dark:text-white flex items-center gap-2">
               <ClipboardCheck className="w-5 h-5 text-amber-600" />
-              <span>Tasklist Pallet Problem</span>
+              <span>
+                Tasklist Pallet Problem
+                {activeWarehouse ? ` · ${activeWarehouse.namaGudang}` : ''}
+              </span>
             </h2>
             <p className="text-xs text-slate-500 mt-0.5">
               Klik <strong>Edit Data</strong> untuk memperbarui No. Pallet, Bin, Qty Box, Batch, maupun catatan problem, atau klik <strong>Selesai</strong> bila kendala sudah beres.
@@ -277,6 +320,24 @@ export const PalletNotesCheckView: React.FC<PalletNotesCheckViewProps> = ({
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            {activeWarehouse && areaWarehouses.length > 1 && (
+              <select
+                value={selectedWarehouseFilter}
+                onChange={(e) => setSelectedWarehouseFilter(e.target.value)}
+                aria-label="Filter gudang area aktif"
+                className="text-xs font-semibold bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg px-2.5 py-2 text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-blue-500"
+              >
+                {areaWarehouses.map((wh) => (
+                  <option key={wh.id} value={wh.id}>
+                    {wh.namaGudang}
+                  </option>
+                ))}
+                <option value="AREA_ALL">
+                  Semua Gudang ({activeWarehouse.locationGroup})
+                </option>
+              </select>
+            )}
+
             <div className="relative">
               <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
               <input
@@ -497,12 +558,23 @@ export const PalletNotesCheckView: React.FC<PalletNotesCheckViewProps> = ({
                     type="text"
                     required
                     value={editingRecord.lokasiBin}
-                    onChange={(e) =>
+                    onChange={(e) => {
+                      const formatted = e.target.value
+                        .toUpperCase()
+                        .replace(/(\.\d+)([AB])$/, (_, num, fl) => `${num}${fl.toLowerCase()}`);
                       setEditingRecord({
                         ...editingRecord,
-                        lokasiBin: e.target.value.toUpperCase()
-                      })
-                    }
+                        lokasiBin: formatted
+                      });
+                    }}
+                    onBlur={() => {
+                      if (editingRecord.lokasiBin.trim()) {
+                        setEditingRecord({
+                          ...editingRecord,
+                          lokasiBin: normalizeBinCode(editingRecord.lokasiBin)
+                        });
+                      }
+                    }}
                     className="w-full font-mono font-bold text-blue-700 dark:text-blue-400 bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg px-3 py-2 focus:outline-none focus:ring-2 focus:ring-blue-500"
                   />
                 </div>

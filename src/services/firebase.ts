@@ -1,6 +1,7 @@
 import { initializeApp, getApps, getApp } from 'firebase/app';
 import {
   getFirestore,
+  initializeFirestore,
   collection,
   doc,
   setDoc,
@@ -38,10 +39,20 @@ const warehouseApp =
   getApps().find((a) => a.name === WAREHOUSE_APP_NAME) ||
   initializeApp(WAREHOUSE_FIREBASE_CONFIG, WAREHOUSE_APP_NAME);
 
-export const db = getFirestore(
-  warehouseApp,
-  WAREHOUSE_FIREBASE_CONFIG.firestoreDatabaseId
-);
+export const db = (() => {
+  try {
+    return initializeFirestore(
+      warehouseApp,
+      { experimentalAutoDetectLongPolling: true },
+      WAREHOUSE_FIREBASE_CONFIG.firestoreDatabaseId
+    );
+  } catch {
+    return getFirestore(
+      warehouseApp,
+      WAREHOUSE_FIREBASE_CONFIG.firestoreDatabaseId
+    );
+  }
+})();
 
 export enum OperationType {
   CREATE = 'create',
@@ -82,6 +93,196 @@ export function handleFirestoreError(
   };
   console.error('Firestore Error: ', JSON.stringify(errInfo));
   throw new Error(JSON.stringify(errInfo));
+}
+
+// -------------------------------------------------------------
+// FIRESTORE DAILY WRITE QUOTA GUARD & PENDING LOCAL WRITE QUEUE
+// -------------------------------------------------------------
+const QUOTA_COOLDOWN_UNTIL_KEY = 'pallettrack_firestore_write_quota_until_v1';
+const PENDING_PALLET_WRITES_KEY = 'pallettrack_pending_pallet_writes_v1';
+let memoryQuotaCooldownUntil = 0;
+let lastQuotaWarnAt = 0;
+
+export function isFirestoreQuotaError(error: unknown): boolean {
+  if (!error) return false;
+  const code =
+    typeof error === 'object' && error !== null && 'code' in error
+      ? String((error as { code?: unknown }).code || '').toLowerCase()
+      : '';
+  const msg = (error instanceof Error ? error.message : String(error)).toLowerCase();
+  return (
+    code.includes('resource-exhausted') ||
+    msg.includes('resource-exhausted') ||
+    msg.includes('quota limit exceeded') ||
+    msg.includes('quota exceeded')
+  );
+}
+
+export function isFirestoreWriteQuotaCoolingDown(): boolean {
+  const now = Date.now();
+  if (memoryQuotaCooldownUntil > now) return true;
+  try {
+    const raw = localStorage.getItem(QUOTA_COOLDOWN_UNTIL_KEY);
+    if (raw) {
+      const until = Number(raw);
+      if (Number.isFinite(until) && until > now) {
+        memoryQuotaCooldownUntil = until;
+        return true;
+      }
+      localStorage.removeItem(QUOTA_COOLDOWN_UNTIL_KEY);
+    }
+  } catch {}
+  return false;
+}
+
+export function markFirestoreWriteQuotaExhausted(cooldownMs = 10 * 60 * 1000): void {
+  const until = Date.now() + cooldownMs;
+  memoryQuotaCooldownUntil = until;
+  try {
+    localStorage.setItem(QUOTA_COOLDOWN_UNTIL_KEY, String(until));
+  } catch {}
+  if (Date.now() - lastQuotaWarnAt > 60_000) {
+    lastQuotaWarnAt = Date.now();
+    console.warn(
+      'Kuota tulis harian Firestore sementara penuh — perubahan disimpan lokal & akan disinkronkan ulang otomatis.'
+    );
+  }
+}
+
+export function getPendingPalletWritesMap(): Record<string, PalletRecord> {
+  try {
+    const raw = localStorage.getItem(PENDING_PALLET_WRITES_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return parsed as Record<string, PalletRecord>;
+    }
+  } catch {}
+  return {};
+}
+
+export function queuePendingPalletWrites(records: PalletRecord[]): void {
+  if (!records || records.length === 0) return;
+  try {
+    const map = getPendingPalletWritesMap();
+    records.forEach((rec) => {
+      if (rec && rec.id) {
+        map[rec.id] = rec;
+      }
+    });
+    localStorage.setItem(PENDING_PALLET_WRITES_KEY, JSON.stringify(map));
+  } catch {}
+}
+
+export function removePendingPalletWrites(ids: string[]): void {
+  if (!ids || ids.length === 0) return;
+  try {
+    const map = getPendingPalletWritesMap();
+    let changed = false;
+    ids.forEach((id) => {
+      if (id in map) {
+        delete map[id];
+        changed = true;
+      }
+    });
+    if (changed) {
+      if (Object.keys(map).length === 0) {
+        localStorage.removeItem(PENDING_PALLET_WRITES_KEY);
+      } else {
+        localStorage.setItem(PENDING_PALLET_WRITES_KEY, JSON.stringify(map));
+      }
+    }
+  } catch {}
+}
+
+export function mergePendingPalletWrites(cloudRecords: PalletRecord[]): PalletRecord[] {
+  const pendingMap = getPendingPalletWritesMap();
+  const pendingEntries = Object.values(pendingMap);
+  if (pendingEntries.length === 0) return cloudRecords;
+
+  const byId = new Map<string, PalletRecord>();
+  cloudRecords.forEach((r) => {
+    if (r && r.id) byId.set(r.id, r);
+  });
+
+  const toClear: string[] = [];
+  pendingEntries.forEach((localRec) => {
+    const cloudRec = byId.get(localRec.id);
+    if (!cloudRec) {
+      byId.set(localRec.id, localRec);
+      return;
+    }
+    const localTs = new Date(localRec.updatedAt || localRec.submittedAt || 0).getTime();
+    const cloudTs = new Date(cloudRec.updatedAt || cloudRec.submittedAt || 0).getTime();
+    if (localTs > cloudTs) {
+      byId.set(localRec.id, localRec);
+    } else {
+      toClear.push(localRec.id);
+    }
+  });
+
+  if (toClear.length > 0) {
+    removePendingPalletWrites(toClear);
+  }
+
+  return Array.from(byId.values()).sort(
+    (a, b) => new Date(b.submittedAt).getTime() - new Date(a.submittedAt).getTime()
+  );
+}
+
+async function runGuardedWrite(
+  operationType: OperationType,
+  path: string,
+  fn: () => Promise<void>,
+  onQuotaSkipped?: () => void
+): Promise<boolean> {
+  if (isFirestoreWriteQuotaCoolingDown()) {
+    onQuotaSkipped?.();
+    return false;
+  }
+  try {
+    await fn();
+    return true;
+  } catch (error) {
+    if (isFirestoreQuotaError(error)) {
+      markFirestoreWriteQuotaExhausted();
+      onQuotaSkipped?.();
+      return false;
+    }
+    handleFirestoreError(error, operationType, path);
+  }
+}
+
+export async function flushPendingPalletWrites(): Promise<number> {
+  if (isFirestoreWriteQuotaCoolingDown()) return 0;
+  const pendingList = Object.values(getPendingPalletWritesMap());
+  if (pendingList.length === 0) return 0;
+  let flushed = 0;
+  const CHUNK_SIZE = 400;
+  for (let i = 0; i < pendingList.length; i += CHUNK_SIZE) {
+    const slice = pendingList.slice(i, i + CHUNK_SIZE);
+    const ok = await runGuardedWrite(OperationType.WRITE, PALLET_COLLECTION, async () => {
+      const batch = writeBatch(db);
+      slice.forEach((record) => {
+        const safeDocId = String(record.id || '').trim().replace(/\//g, '-').slice(0, 128);
+        if (!safeDocId) return;
+        const normalizedRecord: PalletRecord = {
+          ...record,
+          id: safeDocId,
+          barcodeNumber: String(record.barcodeNumber || record.nomorPallet || safeDocId),
+          namaBarang: String(record.namaBarang || '-'),
+          qtyPallet: Number.isFinite(Number(record.qtyPallet)) ? Number(record.qtyPallet) : 0,
+          lokasiBin: String(record.lokasiBin || 'BELUM PLOT')
+        };
+        batch.set(doc(db, PALLET_COLLECTION, safeDocId), sanitizeForFirestore(normalizedRecord));
+      });
+      await batch.commit();
+    });
+    if (!ok) break;
+    removePendingPalletWrites(slice.map((r) => r.id));
+    flushed += slice.length;
+  }
+  return flushed;
 }
 
 /**
@@ -166,19 +367,25 @@ export function subscribeToPalletRecords(
  */
 export async function savePalletRecordsBatch(records: PalletRecord[]): Promise<void> {
   if (records.length === 0) return;
-  try {
-    const CHUNK_SIZE = 400;
-    for (let i = 0; i < records.length; i += CHUNK_SIZE) {
-      const slice = records.slice(i, i + CHUNK_SIZE);
-      const batch = writeBatch(db);
-      slice.forEach((record) => {
-        const ref = doc(db, PALLET_COLLECTION, record.id);
-        batch.set(ref, sanitizeForFirestore(record));
-      });
-      await batch.commit();
+  queuePendingPalletWrites(records);
+  const ok = await runGuardedWrite(
+    OperationType.WRITE,
+    PALLET_COLLECTION,
+    async () => {
+      const CHUNK_SIZE = 400;
+      for (let i = 0; i < records.length; i += CHUNK_SIZE) {
+        const slice = records.slice(i, i + CHUNK_SIZE);
+        const batch = writeBatch(db);
+        slice.forEach((record) => {
+          const ref = doc(db, PALLET_COLLECTION, record.id);
+          batch.set(ref, sanitizeForFirestore(record));
+        });
+        await batch.commit();
+      }
     }
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, PALLET_COLLECTION);
+  );
+  if (ok) {
+    removePendingPalletWrites(records.map((r) => r.id));
   }
 }
 
@@ -186,11 +393,27 @@ export async function savePalletRecordsBatch(records: PalletRecord[]): Promise<v
  * Update an existing pallet record in Firestore
  */
 export async function updatePalletRecord(record: PalletRecord): Promise<void> {
-  try {
-    const ref = doc(db, PALLET_COLLECTION, record.id);
-    await setDoc(ref, sanitizeForFirestore(record));
-  } catch (error) {
-    handleFirestoreError(error, OperationType.UPDATE, `${PALLET_COLLECTION}/${record.id}`);
+  const safeDocId = String(record.id || '').trim().replace(/\//g, '-').slice(0, 128);
+  if (!safeDocId) return;
+  const normalizedRecord: PalletRecord = {
+    ...record,
+    id: safeDocId,
+    barcodeNumber: String(record.barcodeNumber || record.nomorPallet || safeDocId),
+    namaBarang: String(record.namaBarang || '-'),
+    qtyPallet: Number.isFinite(Number(record.qtyPallet)) ? Number(record.qtyPallet) : 0,
+    lokasiBin: String(record.lokasiBin || 'BELUM PLOT')
+  };
+  queuePendingPalletWrites([normalizedRecord]);
+  const ok = await runGuardedWrite(
+    OperationType.UPDATE,
+    `${PALLET_COLLECTION}/${safeDocId}`,
+    async () => {
+      const ref = doc(db, PALLET_COLLECTION, safeDocId);
+      await setDoc(ref, sanitizeForFirestore(normalizedRecord));
+    }
+  );
+  if (ok) {
+    removePendingPalletWrites([safeDocId]);
   }
 }
 
@@ -201,7 +424,7 @@ export async function updatePalletsBinOrder(
   updates: { id: string; binOrder: number }[]
 ): Promise<void> {
   if (!updates || updates.length === 0) return;
-  try {
+  await runGuardedWrite(OperationType.WRITE, PALLET_COLLECTION, async () => {
     const batch = writeBatch(db);
     const nowIso = new Date().toISOString();
     updates.forEach(({ id, binOrder }) => {
@@ -213,20 +436,21 @@ export async function updatePalletsBinOrder(
       });
     });
     await batch.commit();
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, PALLET_COLLECTION);
-  }
+  });
 }
 
 /**
  * Delete a single pallet record from Firestore
  */
 export async function deletePalletRecord(recordId: string): Promise<void> {
-  try {
-    await deleteDoc(doc(db, PALLET_COLLECTION, recordId));
-  } catch (error) {
-    handleFirestoreError(error, OperationType.DELETE, `${PALLET_COLLECTION}/${recordId}`);
-  }
+  removePendingPalletWrites([recordId]);
+  await runGuardedWrite(
+    OperationType.DELETE,
+    `${PALLET_COLLECTION}/${recordId}`,
+    async () => {
+      await deleteDoc(doc(db, PALLET_COLLECTION, recordId));
+    }
+  );
 }
 
 /**
@@ -239,7 +463,7 @@ export async function updatePalletsOutbound(
   petugas?: string
 ): Promise<void> {
   if (palletIds.length === 0) return;
-  try {
+  await runGuardedWrite(OperationType.WRITE, PALLET_COLLECTION, async () => {
     const batch = writeBatch(db);
     const nowIso = new Date().toISOString();
     palletIds.forEach((id) => {
@@ -254,9 +478,7 @@ export async function updatePalletsOutbound(
       });
     });
     await batch.commit();
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, PALLET_COLLECTION);
-  }
+  });
 }
 
 /**
@@ -264,7 +486,7 @@ export async function updatePalletsOutbound(
  */
 export async function restorePalletsToBin(palletIds: string[]): Promise<void> {
   if (palletIds.length === 0) return;
-  try {
+  await runGuardedWrite(OperationType.WRITE, PALLET_COLLECTION, async () => {
     const batch = writeBatch(db);
     const nowIso = new Date().toISOString();
     palletIds.forEach((id) => {
@@ -279,9 +501,7 @@ export async function restorePalletsToBin(palletIds: string[]): Promise<void> {
       });
     });
     await batch.commit();
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, PALLET_COLLECTION);
-  }
+  });
 }
 
 /**
@@ -289,6 +509,9 @@ export async function restorePalletsToBin(palletIds: string[]): Promise<void> {
  */
 export async function clearAllPalletRecords(): Promise<void> {
   try {
+    localStorage.removeItem(PENDING_PALLET_WRITES_KEY);
+  } catch {}
+  await runGuardedWrite(OperationType.WRITE, PALLET_COLLECTION, async () => {
     const snapshot = await getDocs(collection(db, PALLET_COLLECTION));
     const docs = snapshot.docs;
     const CHUNK_SIZE = 400;
@@ -300,9 +523,7 @@ export async function clearAllPalletRecords(): Promise<void> {
       });
       await batch.commit();
     }
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, PALLET_COLLECTION);
-  }
+  });
 }
 
 /**
@@ -337,11 +558,9 @@ export function subscribeToMasterItems(
  * Save/update a master item in Firestore
  */
 export async function saveMasterItem(item: MasterItem): Promise<void> {
-  try {
+  await runGuardedWrite(OperationType.WRITE, `${MASTER_COLLECTION}/${item.id}`, async () => {
     await setDoc(doc(db, MASTER_COLLECTION, item.id), sanitizeForFirestore(item));
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, `${MASTER_COLLECTION}/${item.id}`);
-  }
+  });
 }
 
 /**
@@ -349,26 +568,22 @@ export async function saveMasterItem(item: MasterItem): Promise<void> {
  */
 export async function seedMasterItems(items: MasterItem[]): Promise<void> {
   if (items.length === 0) return;
-  try {
+  await runGuardedWrite(OperationType.WRITE, MASTER_COLLECTION, async () => {
     const batch = writeBatch(db);
     items.forEach((item) => {
       batch.set(doc(db, MASTER_COLLECTION, item.id), sanitizeForFirestore(item));
     });
     await batch.commit();
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, MASTER_COLLECTION);
-  }
+  });
 }
 
 /**
  * Delete a master item from Firestore
  */
 export async function deleteMasterItem(itemId: string): Promise<void> {
-  try {
+  await runGuardedWrite(OperationType.DELETE, `${MASTER_COLLECTION}/${itemId}`, async () => {
     await deleteDoc(doc(db, MASTER_COLLECTION, itemId));
-  } catch (error) {
-    handleFirestoreError(error, OperationType.DELETE, `${MASTER_COLLECTION}/${itemId}`);
-  }
+  });
 }
 
 const ROUTES_COLLECTION = 'master_routes';
@@ -404,32 +619,26 @@ export function subscribeToMasterRoutes(
 }
 
 export async function saveMasterRoute(route: import('../types/warehouse').MasterRoute): Promise<void> {
-  try {
+  await runGuardedWrite(OperationType.WRITE, `${ROUTES_COLLECTION}/${route.id}`, async () => {
     await setDoc(doc(db, ROUTES_COLLECTION, route.id), sanitizeForFirestore(route));
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, `${ROUTES_COLLECTION}/${route.id}`);
-  }
+  });
 }
 
 export async function seedMasterRoutes(routes: import('../types/warehouse').MasterRoute[]): Promise<void> {
   if (routes.length === 0) return;
-  try {
+  await runGuardedWrite(OperationType.WRITE, ROUTES_COLLECTION, async () => {
     const batch = writeBatch(db);
     routes.forEach((route) => {
       batch.set(doc(db, ROUTES_COLLECTION, route.id), sanitizeForFirestore(route));
     });
     await batch.commit();
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, ROUTES_COLLECTION);
-  }
+  });
 }
 
 export async function deleteMasterRoute(routeId: string): Promise<void> {
-  try {
+  await runGuardedWrite(OperationType.DELETE, `${ROUTES_COLLECTION}/${routeId}`, async () => {
     await deleteDoc(doc(db, ROUTES_COLLECTION, routeId));
-  } catch (error) {
-    handleFirestoreError(error, OperationType.DELETE, `${ROUTES_COLLECTION}/${routeId}`);
-  }
+  });
 }
 
 /**
@@ -461,32 +670,26 @@ export function subscribeToMasterVendors(
 }
 
 export async function saveMasterVendor(vendor: import('../types/warehouse').MasterVendor): Promise<void> {
-  try {
+  await runGuardedWrite(OperationType.WRITE, `${VENDORS_COLLECTION}/${vendor.id}`, async () => {
     await setDoc(doc(db, VENDORS_COLLECTION, vendor.id), sanitizeForFirestore(vendor));
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, `${VENDORS_COLLECTION}/${vendor.id}`);
-  }
+  });
 }
 
 export async function seedMasterVendors(vendors: import('../types/warehouse').MasterVendor[]): Promise<void> {
   if (vendors.length === 0) return;
-  try {
+  await runGuardedWrite(OperationType.WRITE, VENDORS_COLLECTION, async () => {
     const batch = writeBatch(db);
     vendors.forEach((vendor) => {
       batch.set(doc(db, VENDORS_COLLECTION, vendor.id), sanitizeForFirestore(vendor));
     });
     await batch.commit();
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, VENDORS_COLLECTION);
-  }
+  });
 }
 
 export async function deleteMasterVendor(vendorId: string): Promise<void> {
-  try {
+  await runGuardedWrite(OperationType.DELETE, `${VENDORS_COLLECTION}/${vendorId}`, async () => {
     await deleteDoc(doc(db, VENDORS_COLLECTION, vendorId));
-  } catch (error) {
-    handleFirestoreError(error, OperationType.DELETE, `${VENDORS_COLLECTION}/${vendorId}`);
-  }
+  });
 }
 
 /**
@@ -521,55 +724,59 @@ export function subscribeToSuratJalanRecords(
 export async function saveSuratJalanRecord(
   record: import('../types/warehouse').SuratJalanRecord
 ): Promise<void> {
-  try {
-    const suratRef = doc(db, SURAT_JALAN_COLLECTION, record.id);
-    await setDoc(suratRef, sanitizeForFirestore(record));
+  await runGuardedWrite(
+    OperationType.WRITE,
+    `${SURAT_JALAN_COLLECTION}/${record.id}`,
+    async () => {
+      const suratRef = doc(db, SURAT_JALAN_COLLECTION, record.id);
+      await setDoc(suratRef, sanitizeForFirestore(record));
 
-    // Also mark the associated pallet records with suratJalanId and noSuratJalan (ignore missing docs)
-    if (record.palletIds && record.palletIds.length > 0) {
-      await Promise.all(
-        record.palletIds.map((pid) =>
-          updateDoc(doc(db, PALLET_COLLECTION, pid), {
-            suratJalanId: record.id,
-            noSuratJalan: record.noSuratJalan
-          }).catch(() => undefined)
-        )
-      );
+      if (record.palletIds && record.palletIds.length > 0) {
+        await Promise.all(
+          record.palletIds.map((pid) =>
+            updateDoc(doc(db, PALLET_COLLECTION, pid), {
+              suratJalanId: record.id,
+              noSuratJalan: record.noSuratJalan
+            }).catch(() => undefined)
+          )
+        );
+      }
     }
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, `${SURAT_JALAN_COLLECTION}/${record.id}`);
-  }
+  );
 }
 
 export async function updateSuratJalanRecord(
   record: import('../types/warehouse').SuratJalanRecord
 ): Promise<void> {
-  try {
-    const suratRef = doc(db, SURAT_JALAN_COLLECTION, record.id);
-    await setDoc(suratRef, sanitizeForFirestore(record));
+  await runGuardedWrite(
+    OperationType.WRITE,
+    `${SURAT_JALAN_COLLECTION}/${record.id}`,
+    async () => {
+      const suratRef = doc(db, SURAT_JALAN_COLLECTION, record.id);
+      await setDoc(suratRef, sanitizeForFirestore(record));
 
-    // Sinkronkan nomor Surat Jalan pada pallet terkait (abaikan jika dokumen pallet sudah dihapus)
-    if (record.palletIds && record.palletIds.length > 0) {
-      await Promise.all(
-        record.palletIds.map((pid) =>
-          updateDoc(doc(db, PALLET_COLLECTION, pid), {
-            suratJalanId: record.id,
-            noSuratJalan: record.noSuratJalan
-          }).catch(() => undefined)
-        )
-      );
+      if (record.palletIds && record.palletIds.length > 0) {
+        await Promise.all(
+          record.palletIds.map((pid) =>
+            updateDoc(doc(db, PALLET_COLLECTION, pid), {
+              suratJalanId: record.id,
+              noSuratJalan: record.noSuratJalan
+            }).catch(() => undefined)
+          )
+        );
+      }
     }
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, `${SURAT_JALAN_COLLECTION}/${record.id}`);
-  }
+  );
 }
 
 export async function deleteSuratJalanRecord(suratId: string): Promise<void> {
-  try {
-    await deleteDoc(doc(db, SURAT_JALAN_COLLECTION, suratId));
-  } catch (error) {
-    handleFirestoreError(error, OperationType.DELETE, `${SURAT_JALAN_COLLECTION}/${suratId}`);
-  }
+  await runGuardedWrite(
+    OperationType.DELETE,
+    `${SURAT_JALAN_COLLECTION}/${suratId}`,
+    async () => {
+      await deleteDoc(doc(db, SURAT_JALAN_COLLECTION, suratId));
+    }
+  );
 }
 
 // -------------------------------------------------------------
@@ -603,34 +810,28 @@ export function subscribeToMasterTariffs(
 export async function saveMasterTariff(
   tariff: import('../types/warehouse').MasterRouteTariff
 ): Promise<void> {
-  try {
+  await runGuardedWrite(OperationType.WRITE, `${TARIFFS_COLLECTION}/${tariff.id}`, async () => {
     await setDoc(doc(db, TARIFFS_COLLECTION, tariff.id), sanitizeForFirestore(tariff));
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, `${TARIFFS_COLLECTION}/${tariff.id}`);
-  }
+  });
 }
 
 export async function seedMasterTariffs(
   tariffs: import('../types/warehouse').MasterRouteTariff[]
 ): Promise<void> {
   if (tariffs.length === 0) return;
-  try {
+  await runGuardedWrite(OperationType.WRITE, TARIFFS_COLLECTION, async () => {
     const batch = writeBatch(db);
     tariffs.forEach((t) => {
       batch.set(doc(db, TARIFFS_COLLECTION, t.id), sanitizeForFirestore(t));
     });
     await batch.commit();
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, TARIFFS_COLLECTION);
-  }
+  });
 }
 
 export async function deleteMasterTariff(tariffId: string): Promise<void> {
-  try {
+  await runGuardedWrite(OperationType.DELETE, `${TARIFFS_COLLECTION}/${tariffId}`, async () => {
     await deleteDoc(doc(db, TARIFFS_COLLECTION, tariffId));
-  } catch (error) {
-    handleFirestoreError(error, OperationType.DELETE, `${TARIFFS_COLLECTION}/${tariffId}`);
-  }
+  });
 }
 
 // -------------------------------------------------------------
@@ -664,34 +865,28 @@ export function subscribeToBlacklist(
 export async function saveBlacklistRecord(
   record: import('../types/warehouse').BlacklistRecord
 ): Promise<void> {
-  try {
+  await runGuardedWrite(OperationType.WRITE, `${BLACKLIST_COLLECTION}/${record.id}`, async () => {
     await setDoc(doc(db, BLACKLIST_COLLECTION, record.id), sanitizeForFirestore(record));
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, `${BLACKLIST_COLLECTION}/${record.id}`);
-  }
+  });
 }
 
 export async function seedBlacklistRecords(
   records: import('../types/warehouse').BlacklistRecord[]
 ): Promise<void> {
   if (records.length === 0) return;
-  try {
+  await runGuardedWrite(OperationType.WRITE, BLACKLIST_COLLECTION, async () => {
     const batch = writeBatch(db);
     records.forEach((r) => {
       batch.set(doc(db, BLACKLIST_COLLECTION, r.id), sanitizeForFirestore(r));
     });
     await batch.commit();
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, BLACKLIST_COLLECTION);
-  }
+  });
 }
 
 export async function deleteBlacklistRecord(recordId: string): Promise<void> {
-  try {
+  await runGuardedWrite(OperationType.DELETE, `${BLACKLIST_COLLECTION}/${recordId}`, async () => {
     await deleteDoc(doc(db, BLACKLIST_COLLECTION, recordId));
-  } catch (error) {
-    handleFirestoreError(error, OperationType.DELETE, `${BLACKLIST_COLLECTION}/${recordId}`);
-  }
+  });
 }
 
 // -------------------------------------------------------------
@@ -725,34 +920,28 @@ export function subscribeToWarehouseUsers(
 export async function saveWarehouseUser(
   user: import('../types/warehouse').WarehouseUser
 ): Promise<void> {
-  try {
+  await runGuardedWrite(OperationType.WRITE, `${USERS_COLLECTION}/${user.id}`, async () => {
     await setDoc(doc(db, USERS_COLLECTION, user.id), sanitizeForFirestore(user));
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, `${USERS_COLLECTION}/${user.id}`);
-  }
+  });
 }
 
 export async function seedWarehouseUsers(
   users: import('../types/warehouse').WarehouseUser[]
 ): Promise<void> {
   if (users.length === 0) return;
-  try {
+  await runGuardedWrite(OperationType.WRITE, USERS_COLLECTION, async () => {
     const batch = writeBatch(db);
     users.forEach((u) => {
       batch.set(doc(db, USERS_COLLECTION, u.id), sanitizeForFirestore(u));
     });
     await batch.commit();
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, USERS_COLLECTION);
-  }
+  });
 }
 
 export async function deleteWarehouseUser(userId: string): Promise<void> {
-  try {
+  await runGuardedWrite(OperationType.DELETE, `${USERS_COLLECTION}/${userId}`, async () => {
     await deleteDoc(doc(db, USERS_COLLECTION, userId));
-  } catch (error) {
-    handleFirestoreError(error, OperationType.DELETE, `${USERS_COLLECTION}/${userId}`);
-  }
+  });
 }
 
 // -------------------------------------------------------------
@@ -786,19 +975,23 @@ export function subscribeToMasterWarehouses(
 export async function saveMasterWarehouse(
   warehouse: import('../types/warehouse').MasterWarehouse
 ): Promise<void> {
-  try {
-    await setDoc(doc(db, WAREHOUSES_COLLECTION, warehouse.id), sanitizeForFirestore(warehouse));
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, `${WAREHOUSES_COLLECTION}/${warehouse.id}`);
-  }
+  await runGuardedWrite(
+    OperationType.WRITE,
+    `${WAREHOUSES_COLLECTION}/${warehouse.id}`,
+    async () => {
+      await setDoc(doc(db, WAREHOUSES_COLLECTION, warehouse.id), sanitizeForFirestore(warehouse));
+    }
+  );
 }
 
 export async function deleteMasterWarehouse(warehouseId: string): Promise<void> {
-  try {
-    await deleteDoc(doc(db, WAREHOUSES_COLLECTION, warehouseId));
-  } catch (error) {
-    handleFirestoreError(error, OperationType.DELETE, `${WAREHOUSES_COLLECTION}/${warehouseId}`);
-  }
+  await runGuardedWrite(
+    OperationType.DELETE,
+    `${WAREHOUSES_COLLECTION}/${warehouseId}`,
+    async () => {
+      await deleteDoc(doc(db, WAREHOUSES_COLLECTION, warehouseId));
+    }
+  );
 }
 
 // -------------------------------------------------------------
@@ -843,10 +1036,15 @@ export function subscribeToMasterRegistryMeta(
 }
 
 export async function saveMasterRegistryMeta(meta: MasterRegistryMeta): Promise<void> {
+  if (isFirestoreWriteQuotaCoolingDown()) return;
   try {
     const ref = doc(db, APP_SETTINGS_COLLECTION, MASTER_META_DOC_ID);
     await setDoc(ref, sanitizeForFirestore(meta));
   } catch (error) {
+    if (isFirestoreQuotaError(error)) {
+      markFirestoreWriteQuotaExhausted();
+      return;
+    }
     console.error('Failed to save master registry meta:', error);
   }
 }
@@ -896,16 +1094,14 @@ export function subscribeToSheetsBridgeConfig(
 }
 
 export async function saveSheetsBridgeConfig(config: SheetsBridgeConfig): Promise<void> {
-  try {
-    const ref = doc(db, APP_SETTINGS_COLLECTION, SHEETS_BRIDGE_DOC_ID);
-    await setDoc(ref, sanitizeForFirestore(config));
-  } catch (error) {
-    handleFirestoreError(
-      error,
-      OperationType.WRITE,
-      `${APP_SETTINGS_COLLECTION}/${SHEETS_BRIDGE_DOC_ID}`
-    );
-  }
+  await runGuardedWrite(
+    OperationType.WRITE,
+    `${APP_SETTINGS_COLLECTION}/${SHEETS_BRIDGE_DOC_ID}`,
+    async () => {
+      const ref = doc(db, APP_SETTINGS_COLLECTION, SHEETS_BRIDGE_DOC_ID);
+      await setDoc(ref, sanitizeForFirestore(config));
+    }
+  );
 }
 
 // -------------------------------------------------------------
@@ -939,22 +1135,20 @@ export function subscribeToPoRequests(
 export async function savePoRequestsList(
   requests: import('../types/warehouse').PoRequestRecord[]
 ): Promise<void> {
-  try {
-    const ref = doc(db, APP_SETTINGS_COLLECTION, PO_REQUESTS_DOC_ID);
-    await setDoc(
-      ref,
-      sanitizeForFirestore({
-        requests,
-        updatedAt: new Date().toISOString()
-      })
-    );
-  } catch (error) {
-    handleFirestoreError(
-      error,
-      OperationType.WRITE,
-      `${APP_SETTINGS_COLLECTION}/${PO_REQUESTS_DOC_ID}`
-    );
-  }
+  await runGuardedWrite(
+    OperationType.WRITE,
+    `${APP_SETTINGS_COLLECTION}/${PO_REQUESTS_DOC_ID}`,
+    async () => {
+      const ref = doc(db, APP_SETTINGS_COLLECTION, PO_REQUESTS_DOC_ID);
+      await setDoc(
+        ref,
+        sanitizeForFirestore({
+          requests,
+          updatedAt: new Date().toISOString()
+        })
+      );
+    }
+  );
 }
 
 // -------------------------------------------------------------
@@ -988,6 +1182,7 @@ export async function savePalletRecoverySnapshotCloud(
   signature?: string
 ): Promise<PalletRecoverySnapshotMeta | null> {
   if (!Array.isArray(records) || records.length === 0) return null;
+  if (isFirestoreWriteQuotaCoolingDown()) return null;
   try {
     const cleanRecords = records.filter(
       (r) => r && r.id && !String(r.id).startsWith('demo-')
@@ -1005,7 +1200,8 @@ export async function savePalletRecoverySnapshotCloud(
         }
       }
     } catch {
-      // ignore read failure and overwrite with fresh index
+      // Do not overwrite cloud recovery index blindly when read fails
+      return null;
     }
 
     const latestExisting = existingList[0];
@@ -1079,6 +1275,10 @@ export async function savePalletRecoverySnapshotCloud(
 
     return newMeta;
   } catch (error) {
+    if (isFirestoreQuotaError(error)) {
+      markFirestoreWriteQuotaExhausted();
+      return null;
+    }
     console.warn('Failed to save cloud recovery snapshot:', error);
     return null;
   }

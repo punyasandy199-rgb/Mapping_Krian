@@ -6,7 +6,8 @@ import {
   MasterWarehouse,
   DEFAULT_MASTER_ROUTES,
   DEFAULT_MASTER_WAREHOUSES,
-  resolveBinWarehouseDisplayLabel
+  resolveBinWarehouseDisplayLabel,
+  matchesBinCode
 } from '../types/warehouse';
 import { QrCodeRenderer } from './QrCodeRenderer';
 import { downloadBinManifestPdf, openBinManifestPdfInNewTab } from '../utils/pdfGenerator';
@@ -102,11 +103,10 @@ export const PrintBinManifestModal: React.FC<PrintBinManifestModalProps> = ({
     return options;
   }, [masterRoutes]);
 
-  // Strict Bin Isolation: ALWAYS filter records strictly to this binCode
+  // Strict Bin Isolation: filter strictly for sub-bin (5A.01a/5A.01b) or full base bin (5A.1)
   const binOnlyRecords = useMemo(() => {
-    const targetBin = (binCode || '').trim().toUpperCase();
-    if (!targetBin) return [];
-    return records.filter((r) => (r.lokasiBin || '').trim().toUpperCase() === targetBin);
+    if (!binCode || !binCode.trim()) return [];
+    return records.filter((r) => matchesBinCode(r.lokasiBin, binCode, true));
   }, [records, binCode]);
 
   // Split bin-only records into Active (Remaining in Bin) vs Picked (OUT)

@@ -8,7 +8,8 @@ import {
   PalletBatchEntry,
   PalletRecord,
   SuratJalanItemLine,
-  SuratJalanRecord
+  SuratJalanRecord,
+  normalizeBinCode
 } from '../types/warehouse';
 import {
   formatPalletBatchNumbers,
@@ -344,7 +345,7 @@ function buildPickedRowsForRecord(
         noPallet: p.nomorPallet || p.barcodeNumber || '-',
         kodeItem: p.kodeItem || '-',
         namaBarang: p.namaBarang || '-',
-        lokasiBin: p.lokasiBin || '-',
+        lokasiBin: normalizeBinCode(p.lokasiBin) || '-',
         noBatch,
         rangeBox,
         batchEntries,
@@ -495,17 +496,8 @@ function buildLeftMetaRows(targetRecord: SuratJalanRecord) {
   const leftMetaRows: { label: string; value: string; bold?: boolean }[] = [
     { label: 'Tanggal', value: displayTanggalCetak },
     { label: 'No Polisi', value: targetRecord.noPolisi, bold: true },
-    { label: 'No PO', value: targetRecord.noPo || '-' },
     { label: 'No Surat Jalan', value: targetRecord.noSuratJalan, bold: true }
   ];
-
-  if (
-    targetRecord.noSpp &&
-    targetRecord.noSpp.trim() !== '' &&
-    targetRecord.noSpp.trim() !== '-'
-  ) {
-    leftMetaRows.push({ label: 'No SPP', value: targetRecord.noSpp.trim(), bold: true });
-  }
   if (
     targetRecord.noKontainer &&
     targetRecord.noKontainer.trim() !== '' &&
@@ -1248,20 +1240,6 @@ export const SuratJalanPrintModal: React.FC<SuratJalanPrintModalProps> = ({
     doc.text(tglSjExt, valueX, currentY);
     currentY += metaLineH;
 
-    if (targetRecord.noSpp && targetRecord.noSpp.trim() !== '' && targetRecord.noSpp.trim() !== '-') {
-      doc.text('No. SPP', labelX, currentY);
-      doc.text(':', colonX, currentY);
-      doc.text(targetRecord.noSpp.trim(), valueX, currentY);
-      currentY += metaLineH;
-    }
-
-    if (targetRecord.noPo && targetRecord.noPo.trim() !== '' && targetRecord.noPo.trim() !== '-') {
-      doc.text('No. PO', labelX, currentY);
-      doc.text(':', colonX, currentY);
-      doc.text(targetRecord.noPo.trim(), valueX, currentY);
-      currentY += metaLineH;
-    }
-
     doc.text('Tujuan', labelX, currentY);
     doc.text(':', colonX, currentY);
     doc.setFont('helvetica', 'bold');
@@ -1911,24 +1889,6 @@ export const SuratJalanPrintModal: React.FC<SuratJalanPrintModalProps> = ({
                     <span className="w-3 shrink-0">:</span>
                     <span>{tglSjExt}</span>
                   </div>
-                  {targetRecord.noSpp &&
-                    targetRecord.noSpp.trim() !== '' &&
-                    targetRecord.noSpp.trim() !== '-' && (
-                      <div className="flex items-start">
-                        <span className="w-20 shrink-0">No. SPP</span>
-                        <span className="w-3 shrink-0">:</span>
-                        <span>{targetRecord.noSpp.trim()}</span>
-                      </div>
-                    )}
-                  {targetRecord.noPo &&
-                    targetRecord.noPo.trim() !== '' &&
-                    targetRecord.noPo.trim() !== '-' && (
-                      <div className="flex items-start">
-                        <span className="w-20 shrink-0">No. PO</span>
-                        <span className="w-3 shrink-0">:</span>
-                        <span>{targetRecord.noPo.trim()}</span>
-                      </div>
-                    )}
                   <div className="flex items-start">
                     <span className="w-20 shrink-0">Tujuan</span>
                     <span className="w-3 shrink-0">:</span>
