@@ -3113,7 +3113,10 @@ export default function App() {
         d.getDate() === todayD
       );
     };
-    return records.filter(
+    const scopedList = activeWarehouse
+      ? records.filter((r) => isRecordInWarehouse(r, activeWarehouse, masterWarehouses))
+      : records;
+    return scopedList.filter(
       (r) => !r.monitorChecked && isToday(r.submittedAt)
     ).length;
   })();
@@ -3420,8 +3423,8 @@ export default function App() {
       subtitle: `Daftar pallet problem khusus area ${activeWarehouse.namaGudang} (${activeWarehouse.locationGroup}) untuk ditindaklanjuti & diedit langsung`
     },
     update_monitor: {
-      title: 'Monitoring Update Pallet Harian',
-      subtitle: 'Pantau jumlah dan rincian pallet yang mengalami pembaruan pada tanggal tertentu'
+      title: `Monitoring Update Pallet Harian · ${activeWarehouse.namaGudang}`,
+      subtitle: `Pantau jumlah dan rincian pallet khusus area ${activeWarehouse.namaGudang} (${activeWarehouse.locationGroup}) pada tanggal tertentu`
     },
     surat_jalan: {
       title: 'Surat Jalan / Delivery Note',

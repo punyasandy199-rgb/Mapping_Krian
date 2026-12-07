@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
 import {
   PalletRecord,
   PalletBatchEntry,
@@ -6,11 +6,16 @@ import {
   MasterItem,
   MasterWarehouse,
   SuratJalanRecord,
+  DEFAULT_MASTER_WAREHOUSES,
   COMMON_UNITS,
   CANONICAL_WAREHOUSE_LOCATIONS,
   resolvePalletWarehouseLocation,
   resolvePalletQcStatus,
-  deriveAsalPacking
+  deriveAsalPacking,
+  isRecordInWarehouse,
+  isRecordInWarehouseArea,
+  mapGroupToCanonicalWarehouse,
+  normalizeBinCode
 } from '../types/warehouse';
 import { calculateBatchBoxCount, getPalletBatches } from '../utils/batchCalculator';
 import { exportPalletsToCsv } from '../utils/exporter';
@@ -128,7 +133,7 @@ export const PalletUpdateMonitorView: React.FC<PalletUpdateMonitorViewProps> = (
   suratJalanHistory = [],
   activeWarehouse,
   masterItems = [],
-  masterWarehouses = [],
+  masterWarehouses = DEFAULT_MASTER_WAREHOUSES,
   onUpdateRecord
 }) => {
   const todayKey = useMemo(() => toLocalDateKey(new Date()), []);
@@ -144,7 +149,13 @@ export const PalletUpdateMonitorView: React.FC<PalletUpdateMonitorViewProps> = (
   >('unchecked');
   const [statusFilter, setStatusFilter] = useState<'ALL' | 'IN' | 'OUT'>('ALL');
   const [searchTerm, setSearchTerm] = useState('');
-  const [onlyCurrentWarehouse, setOnlyCurrentWarehouse] = useState(false);
+  const [selectedWarehouseFilter, setSelectedWarehouseFilter] = useState<string>(
+    activeWarehouse?.id || 'AREA_ALL'
+  );
+
+  useEffect(() => {
+    setSelectedWarehouseFilter(activeWarehouse?.id || 'AREA_ALL');
+  }, [activeWarehouse?.id]);
 
   // State modal Update Data Pallet langsung dari halaman Monitoring Update
   const [editingRecord, setEditingRecord] = useState<PalletRecord | null>(null);
@@ -193,7 +204,7 @@ export const PalletUpdateMonitorView: React.FC<PalletUpdateMonitorViewProps> = (
     setEditError(null);
 
     const noPalletClean = (editingRecord.nomorPallet || '').trim().toUpperCase();
-    const binClean = (editingRecord.lokasiBin || '').trim().toUpperCase();
+    const binClean = normalizeBinCode(editingRecord.lokasiBin);
     const namaClean = (editingRecord.namaBarang || '').trim();
     const kodeClean = (editingRecord.kodeItem || '').trim().toUpperCase();
     const qtyNum = Number(editingRecord.qtyPallet);
@@ -246,7 +257,8 @@ export const PalletUpdateMonitorView: React.FC<PalletUpdateMonitorViewProps> = (
     const firstBatch = cleanedBatches[0];
     const originalRecord = records.find((r) => r.id === editingRecord.id);
     const binChanged =
-      originalRecord && originalRecord.lokasiBin.toUpperCase() !== binClean;
+      originalRecord &&
+      normalizeBinCode(originalRecord.lokasiBin).toUpperCase() !== binClean.toUpperCase();
 
     const resolvedGudang =
       (editingRecord.lokasiGudang || '').trim() ||
@@ -260,7 +272,7 @@ export const PalletUpdateMonitorView: React.FC<PalletUpdateMonitorViewProps> = (
       if ((originalRecord.nomorPallet || '').toUpperCase() !== noPalletClean) changedFields.push('No. Pallet');
       if (resolvePalletQcStatus(originalRecord) !== resolvePalletQcStatus(editingRecord)) changedFields.push('Status');
       if ((originalRecord.lokasiGudang || '') !== resolvedGudang) changedFields.push('Gudang');
-      if ((originalRecord.lokasiBin || '').toUpperCase() !== binClean) changedFields.push('Bin');
+      if (normalizeBinCode(originalRecord.lokasiBin).toUpperCase() !== binClean.toUpperCase()) changedFields.push('Bin');
       if ((originalRecord.namaBarang || '') !== namaClean || (originalRecord.kodeItem || '').toUpperCase() !== kodeClean) {
         changedFields.push('Barang');
       }
@@ -325,21 +337,86 @@ export const PalletUpdateMonitorView: React.FC<PalletUpdateMonitorViewProps> = (
     }
   };
 
-  // Filter opsional berdasarkan gudang aktif
-  const scopedRecords = useMemo(() => {
-    if (!onlyCurrentWarehouse || !activeWarehouse) return records;
-    const left = (activeWarehouse.rackLeftPrefix || '').trim().toUpperCase();
-    const right = (activeWarehouse.rackRightPrefix || '').trim().toUpperCase();
-    return records.filter((r) => {
-      const prefix = (r.lokasiBin || '').trim().toUpperCase().split('.')[0];
-      return prefix === left || prefix === right;
-    });
-  }, [records, onlyCurrentWarehouse, activeWarehouse]);
+  // Daftar gudang dalam area aktif (mis. Gd. KRIAN -> Gudang 05, Gudang 06; tidak pernah campur dengan Gd. 137 / SJA 3)
+  const areaWarehouses = useMemo(() => {
+    const pool = masterWarehouses.length > 0 ? masterWarehouses : DEFAULT_MASTER_WAREHOUSES;
+    if (!activeWarehouse) return pool;
+    return pool
+      .filter((w) => w.locationGroup === activeWarehouse.locationGroup)
+      .sort((a, b) =>
+        (a.namaGudang || a.kodeGudang).localeCompare(b.namaGudang || b.kodeGudang, undefined, {
+          numeric: true
+        })
+      );
+  }, [activeWarehouse, masterWarehouses]);
 
-  // Identifikasi No. Pallet yang terinput double di seluruh records (lintas bin, batch, & tanggal)
+  // Isolasi ketat berdasarkan gudang/area aktif (masuk Gd Krian tidak akan pernah melihat data Gd 137 atau SJA 3)
+  const scopedRecords = useMemo(() => {
+    const pool = masterWarehouses.length > 0 ? masterWarehouses : DEFAULT_MASTER_WAREHOUSES;
+    if (!activeWarehouse) return records;
+    if (selectedWarehouseFilter === 'AREA_ALL') {
+      return records.filter((r) =>
+        isRecordInWarehouseArea(r, activeWarehouse.locationGroup, pool)
+      );
+    }
+    const targetWh =
+      areaWarehouses.find((w) => w.id === selectedWarehouseFilter) || activeWarehouse;
+    return records.filter((r) => isRecordInWarehouse(r, targetWh, pool));
+  }, [records, activeWarehouse, selectedWarehouseFilter, areaWarehouses, masterWarehouses]);
+
+  // Isolasi Surat Jalan agar hanya menampilkan Surat Jalan yang berasal dari gudang/area aktif
+  const scopedSuratJalanHistory = useMemo(() => {
+    if (!activeWarehouse) return suratJalanHistory;
+    const pool = masterWarehouses.length > 0 ? masterWarehouses : DEFAULT_MASTER_WAREHOUSES;
+    const recordById = new Map<string, PalletRecord>();
+    records.forEach((r) => recordById.set(r.id, r));
+    const scopedIdSet = new Set(scopedRecords.map((r) => r.id));
+    const targetWh =
+      selectedWarehouseFilter === 'AREA_ALL'
+        ? null
+        : areaWarehouses.find((w) => w.id === selectedWarehouseFilter) || activeWarehouse;
+    const activeCanonical = mapGroupToCanonicalWarehouse(activeWarehouse.locationGroup);
+
+    return suratJalanHistory.filter((sj) => {
+      const palletIds = sj.palletIds || [];
+      if (palletIds.length > 0) {
+        const linkedRecords = palletIds
+          .map((id) => recordById.get(id))
+          .filter((r): r is PalletRecord => Boolean(r));
+        if (linkedRecords.length > 0) {
+          if (targetWh) {
+            return linkedRecords.some(
+              (r) => scopedIdSet.has(r.id) || isRecordInWarehouse(r, targetWh, pool)
+            );
+          }
+          return linkedRecords.some((r) =>
+            isRecordInWarehouseArea(r, activeWarehouse.locationGroup, pool)
+          );
+        }
+      }
+      // Fallback untuk SJ manual / pallet sudah terhapus: cocokkan lokasi asal ruteDari
+      const dariText = `${sj.ruteDariId || ''} ${sj.ruteDariNama || ''}`.trim();
+      if (!dariText) return false;
+      const dariCanonical = mapGroupToCanonicalWarehouse(dariText);
+      if (/137/i.test(dariText)) return activeCanonical === 'Gd 137';
+      if (/sukodono|sja\s*3/i.test(dariText)) return activeCanonical === 'SJA 3 (SJA Sukodono)';
+      if (/krian|gudang\s*0?[56]|gd\.?\s*0?[56]/i.test(dariText)) return activeCanonical === 'Gd Krian';
+      return dariCanonical === activeCanonical;
+    });
+  }, [
+    suratJalanHistory,
+    activeWarehouse,
+    masterWarehouses,
+    records,
+    scopedRecords,
+    selectedWarehouseFilter,
+    areaWarehouses
+  ]);
+
+  // Identifikasi No. Pallet yang terinput double dalam area/gudang aktif
   const duplicateInfoMap = useMemo(() => {
     const byNoPallet = new Map<string, PalletRecord[]>();
-    records.forEach((r) => {
+    scopedRecords.forEach((r) => {
       const key = (r.nomorPallet || '').trim().toUpperCase();
       if (!key || key === '-') return;
       const list = byNoPallet.get(key) || [];
@@ -394,7 +471,7 @@ export const PalletUpdateMonitorView: React.FC<PalletUpdateMonitorViewProps> = (
     });
 
     return result;
-  }, [records]);
+  }, [scopedRecords]);
 
   // Hitung tanggal-tanggal terbaru yang memiliki input baru, update pallet, atau surat jalan agar cepat dipilih petugas
   const recentUpdateDates = useMemo(() => {
@@ -414,7 +491,7 @@ export const PalletUpdateMonitorView: React.FC<PalletUpdateMonitorViewProps> = (
         addKey(toLocalDateKey(r.submittedAt), `p_${r.id}`);
       }
     });
-    suratJalanHistory.forEach((sj) => {
+    scopedSuratJalanHistory.forEach((sj) => {
       const updIso = sj.updatedAt || sj.createdAt;
       if (updIso) {
         addKey(toLocalDateKey(updIso), `sj_${sj.id}`);
@@ -424,7 +501,7 @@ export const PalletUpdateMonitorView: React.FC<PalletUpdateMonitorViewProps> = (
       .map(([dateKey, set]) => [dateKey, set.size] as [string, number])
       .sort((a, b) => b[0].localeCompare(a[0]))
       .slice(0, 6);
-  }, [scopedRecords, suratJalanHistory]);
+  }, [scopedRecords, scopedSuratJalanHistory]);
 
   // Records yang diupdate, diinput baru, belum dicek, vs sudah dicek pada tanggal terpilih
   const datePartition = useMemo(() => {
@@ -467,10 +544,10 @@ export const PalletUpdateMonitorView: React.FC<PalletUpdateMonitorViewProps> = (
     };
   }, [scopedRecords, selectedDate]);
 
-  // Surat Jalan yang dibuat / diupdate pada tanggal terpilih
+  // Surat Jalan yang dibuat / diupdate pada tanggal terpilih (khusus area/gudang aktif)
   const sjOnSelectedDate = useMemo(() => {
     const q = searchTerm.toLowerCase().trim();
-    return suratJalanHistory
+    return scopedSuratJalanHistory
       .filter((sj) => {
         const effIso = sj.updatedAt || sj.createdAt;
         const dateKey = toLocalDateKey(effIso);
@@ -493,7 +570,7 @@ export const PalletUpdateMonitorView: React.FC<PalletUpdateMonitorViewProps> = (
         const tB = new Date(b.updatedAt || b.createdAt || 0).getTime();
         return tB - tA;
       });
-  }, [suratJalanHistory, selectedDate, searchTerm]);
+  }, [scopedSuratJalanHistory, selectedDate, searchTerm]);
 
   const baseByMode = useMemo(() => {
     if (activityMode === 'unchecked') return datePartition.uncheckedOnDate;
@@ -567,7 +644,7 @@ export const PalletUpdateMonitorView: React.FC<PalletUpdateMonitorViewProps> = (
     const currentDate = toLocalDateKey(editingRecord.submittedAt);
     const currentStatus: 'IN' | 'OUT' = editingRecord.status === 'OUT' ? 'OUT' : 'IN';
 
-    return records
+    return scopedRecords
       .filter(
         (r) =>
           r.id !== editingRecord.id &&
@@ -591,7 +668,7 @@ export const PalletUpdateMonitorView: React.FC<PalletUpdateMonitorViewProps> = (
           isActiveConflict
         };
       });
-  }, [editingRecord, records]);
+  }, [editingRecord, scopedRecords]);
 
   return (
     <div className="space-y-6">
@@ -652,21 +729,27 @@ export const PalletUpdateMonitorView: React.FC<PalletUpdateMonitorViewProps> = (
               Kemarin
             </button>
 
-            {activeWarehouse && (
-              <button
-                type="button"
-                onClick={() => setOnlyCurrentWarehouse(!onlyCurrentWarehouse)}
-                className={`px-3 py-2 rounded-lg text-xs font-bold border transition-colors cursor-pointer whitespace-nowrap ${
-                  onlyCurrentWarehouse
-                    ? 'bg-emerald-50 dark:bg-emerald-950/60 border-emerald-300 dark:border-emerald-700 text-emerald-700 dark:text-emerald-300'
-                    : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800'
-                }`}
+            {activeWarehouse && areaWarehouses.length > 1 ? (
+              <select
+                value={selectedWarehouseFilter}
+                onChange={(e) => setSelectedWarehouseFilter(e.target.value)}
+                aria-label={`Filter gudang area ${activeWarehouse.locationGroup}`}
+                className="px-3 py-2 rounded-lg text-xs font-bold border border-emerald-300 dark:border-emerald-700 bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 focus:outline-none focus:ring-2 focus:ring-emerald-500 cursor-pointer"
               >
-                {onlyCurrentWarehouse
-                  ? `Hanya ${activeWarehouse.namaGudang}`
-                  : 'Semua Gudang'}
-              </button>
-            )}
+                {areaWarehouses.map((wh) => (
+                  <option key={wh.id} value={wh.id}>
+                    {wh.namaGudang} ({wh.locationGroup})
+                  </option>
+                ))}
+                <option value="AREA_ALL">
+                  Semua Gudang ({activeWarehouse.locationGroup})
+                </option>
+              </select>
+            ) : activeWarehouse ? (
+              <span className="px-3 py-2 rounded-lg text-xs font-bold border bg-emerald-50 dark:bg-emerald-950/60 border-emerald-300 dark:border-emerald-700 text-emerald-700 dark:text-emerald-300 whitespace-nowrap">
+                {activeWarehouse.namaGudang} ({activeWarehouse.locationGroup})
+              </span>
+            ) : null}
           </div>
         </div>
 

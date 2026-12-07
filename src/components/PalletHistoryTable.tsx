@@ -59,6 +59,8 @@ import {
   LayoutGrid,
   Table as TableIcon,
   ChevronDown,
+  ChevronUp,
+  ChevronRight,
   ExternalLink,
   Eye,
   EyeOff,
@@ -72,7 +74,11 @@ import {
   ArrowUp,
   ArrowDown,
   ArrowRightLeft,
-  Warehouse
+  Warehouse,
+  Scale,
+  Copy,
+  Check,
+  Package
 } from 'lucide-react';
 
 interface PalletHistoryTableProps {
@@ -99,6 +105,24 @@ function toDatetimeLocalValue(iso?: string): string {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(
     d.getHours()
   )}:${pad(d.getMinutes())}`;
+}
+
+function parseWeightKgFromItemName(namaBarang?: string): number | null {
+  if (!namaBarang) return null;
+  const multiMatch = namaBarang.match(/(\d+(?:[.,]\d+)?)\s*[xX×]\s*(\d+(?:[.,]\d+)?)\s*KG\b/i);
+  if (multiMatch) {
+    const mult = parseFloat(multiMatch[1].replace(',', '.'));
+    const kg = parseFloat(multiMatch[2].replace(',', '.'));
+    if (Number.isFinite(mult) && Number.isFinite(kg) && mult > 0 && kg > 0) {
+      return mult * kg;
+    }
+  }
+  const singleMatch = namaBarang.match(/(\d+(?:[.,]\d+)?)\s*KG\b/i);
+  if (singleMatch) {
+    const kg = parseFloat(singleMatch[1].replace(',', '.'));
+    if (Number.isFinite(kg) && kg > 0) return kg;
+  }
+  return null;
 }
 
 export const PalletHistoryTable: React.FC<PalletHistoryTableProps> = ({
@@ -139,6 +163,13 @@ export const PalletHistoryTable: React.FC<PalletHistoryTableProps> = ({
 
   // Per-Bin Accordion state: by default collapsed ("list per bin tidak perlu dilihatkan")
   const [expandedBinCodes, setExpandedBinCodes] = useState<Set<string>>(new Set());
+
+  // Summary Stok per Item state (Ringkas vs Detail + Expand per item + Stok Ada vs Semua)
+  const [isItemSummaryOpen, setIsItemSummaryOpen] = useState<boolean>(true);
+  const [itemSummaryMode, setItemSummaryMode] = useState<'ringkas' | 'detail'>('ringkas');
+  const [itemSummaryStockScope, setItemSummaryStockScope] = useState<'ACTIVE' | 'ALL'>('ACTIVE');
+  const [expandedSummaryKeys, setExpandedSummaryKeys] = useState<Set<string>>(new Set());
+  const [copiedSummary, setCopiedSummary] = useState<boolean>(false);
 
   // Drag-and-drop reorder state (scoped per Bin)
   const [draggedItem, setDraggedItem] = useState<{ id: string; binCode: string } | null>(null);
@@ -804,18 +835,306 @@ export const PalletHistoryTable: React.FC<PalletHistoryTableProps> = ({
     return Array.from(set).sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
   }, [warehouseScopedRecords, targetWarehousesForFilter]);
 
+  // Lookup berat per Box (Kg) dari Master Barang atau parsing nama barang (default 30 Kg)
+  const itemWeightLookup = useMemo(() => {
+    const map = new Map<string, number>();
+    masterItems.forEach((m) => {
+      const w = Number(m.beratPerBoxKg);
+      if (Number.isFinite(w) && w > 0) {
+        if (m.kodeItem) map.set(m.kodeItem.trim().toUpperCase(), w);
+        if (m.namaBarang) map.set(m.namaBarang.trim().toUpperCase(), w);
+      }
+    });
+    return map;
+  }, [masterItems]);
+
+  const resolveBeratPerBoxKg = (record: Pick<PalletRecord, 'kodeItem' | 'namaBarang'>): number => {
+    const kode = (record.kodeItem || '').trim().toUpperCase();
+    const nama = (record.namaBarang || '').trim().toUpperCase();
+    if (kode && itemWeightLookup.has(kode)) return itemWeightLookup.get(kode)!;
+    if (nama && itemWeightLookup.has(nama)) return itemWeightLookup.get(nama)!;
+    const parsed = parseWeightKgFromItemName(record.namaBarang);
+    if (parsed !== null) return parsed;
+    return 30;
+  };
+
   // Statistics strictly within active warehouse/area
   const totalQty = useMemo(() => {
     return warehouseScopedRecords.reduce((sum, r) => sum + (Number(r.qtyPallet) || 0), 0);
   }, [warehouseScopedRecords]);
 
+  const totalKgAll = useMemo(() => {
+    const sum = warehouseScopedRecords.reduce((acc, r) => {
+      const qty = Number(r.qtyPallet) || 0;
+      const perBox = resolveBeratPerBoxKg(r);
+      return acc + qty * perBox;
+    }, 0);
+    return Math.round(sum * 100) / 100;
+  }, [warehouseScopedRecords, itemWeightLookup]);
+
   const uniqueBins = useMemo(() => {
-    return new Set(warehouseScopedRecords.map((r) => r.lokasiBin)).size;
+    return new Set(warehouseScopedRecords.map((r) => normalizeBinCode(r.lokasiBin) || r.lokasiBin)).size;
   }, [warehouseScopedRecords]);
 
   const uniquePallets = useMemo(() => {
     return new Set(warehouseScopedRecords.map((r) => r.nomorPallet || r.id)).size;
   }, [warehouseScopedRecords]);
+
+  // Summary per Item (Nama Item, Qty in Box, Qty in Kg, & Rincian Lokasi Bin)
+  const {
+    itemSummaryList,
+    itemSummaryTotals,
+    summaryActiveCount,
+    summaryAllCount,
+    effectiveSummaryScope
+  } = useMemo(() => {
+    const activeOnly = filteredRecords.filter((r) => {
+      const linkedSj = findLinkedSj(r);
+      return computePalletStockStatus(r, linkedSj) === 'Ada';
+    });
+
+    const effectiveScope: 'ACTIVE' | 'ALL' =
+      selectedStockFilter === 'Habis' ? 'ALL' : itemSummaryStockScope;
+    const sourceRecords = effectiveScope === 'ACTIVE' ? activeOnly : filteredRecords;
+
+    interface BinAgg {
+      binCode: string;
+      warehouseLabel: string;
+      palletSet: Set<string>;
+      rowCount: number;
+      totalBox: number;
+      totalKg: number;
+      batches: Set<string>;
+      qc: { OK: number; BO: number; HOLD: number };
+      outCount: number;
+    }
+
+    interface ItemAgg {
+      key: string;
+      kodeItem: string;
+      namaBarang: string;
+      unit: string;
+      beratPerBoxKg: number;
+      palletSet: Set<string>;
+      rowCount: number;
+      totalBox: number;
+      totalKg: number;
+      qc: { OK: number; BO: number; HOLD: number };
+      binsMap: Map<string, BinAgg>;
+    }
+
+    const itemMap = new Map<string, ItemAgg>();
+    const grandPalletSet = new Set<string>();
+    const grandBinSet = new Set<string>();
+    let grandBox = 0;
+    let grandKg = 0;
+
+    sourceRecords.forEach((r) => {
+      const kode = (r.kodeItem || '-').trim().toUpperCase();
+      const nama = (r.namaBarang || 'Tanpa Nama').trim();
+      const key = `${kode}::${nama.toUpperCase()}`;
+      const qtyBox = Number(r.qtyPallet) || 0;
+      const perBox = resolveBeratPerBoxKg(r);
+      const qtyKg = qtyBox * perBox;
+      const binCode = isPalletPendingBinPlot(r)
+        ? 'BELUM PLOT'
+        : normalizeBinCode(r.lokasiBin) || 'UNKNOWN';
+      const palletKey = (r.nomorPallet || '').trim().toUpperCase() || r.id;
+      const qc = resolvePalletQcStatus(r);
+      const whShort = resolveBinWarehouseDisplayLabel(
+        binCode,
+        masterWarehouses,
+        [r],
+        activeWarehouse
+      );
+
+      let entry = itemMap.get(key);
+      if (!entry) {
+        entry = {
+          key,
+          kodeItem: kode,
+          namaBarang: nama,
+          unit: r.unit || 'Box',
+          beratPerBoxKg: perBox,
+          palletSet: new Set<string>(),
+          rowCount: 0,
+          totalBox: 0,
+          totalKg: 0,
+          qc: { OK: 0, BO: 0, HOLD: 0 },
+          binsMap: new Map<string, BinAgg>()
+        };
+        itemMap.set(key, entry);
+      }
+
+      entry.palletSet.add(palletKey);
+      entry.rowCount += 1;
+      entry.totalBox += qtyBox;
+      entry.totalKg += qtyKg;
+      entry.qc[qc] += 1;
+
+      grandPalletSet.add(palletKey);
+      grandBinSet.add(binCode);
+      grandBox += qtyBox;
+      grandKg += qtyKg;
+
+      let binEntry = entry.binsMap.get(binCode);
+      if (!binEntry) {
+        binEntry = {
+          binCode,
+          warehouseLabel: whShort,
+          palletSet: new Set<string>(),
+          rowCount: 0,
+          totalBox: 0,
+          totalKg: 0,
+          batches: new Set<string>(),
+          qc: { OK: 0, BO: 0, HOLD: 0 },
+          outCount: 0
+        };
+        entry.binsMap.set(binCode, binEntry);
+      }
+
+      binEntry.palletSet.add(palletKey);
+      binEntry.rowCount += 1;
+      binEntry.totalBox += qtyBox;
+      binEntry.totalKg += qtyKg;
+      binEntry.qc[qc] += 1;
+      if (r.status === 'OUT') binEntry.outCount += 1;
+
+      const batches = getPalletBatches(r);
+      if (batches.length > 0) {
+        batches.forEach((b) => {
+          if (b.noBatch && b.noBatch.trim() && b.noBatch.trim() !== '-') {
+            binEntry!.batches.add(b.noBatch.trim().toUpperCase());
+          }
+        });
+      } else if (r.noBatch && r.noBatch.trim() && r.noBatch.trim() !== '-') {
+        binEntry.batches.add(r.noBatch.trim().toUpperCase());
+      }
+    });
+
+    const list = Array.from(itemMap.values())
+      .map((item) => {
+        const locations = Array.from(item.binsMap.values())
+          .map((b) => ({
+            binCode: b.binCode,
+            warehouseLabel: b.warehouseLabel,
+            palletCount: b.palletSet.size,
+            rowCount: b.rowCount,
+            totalBox: b.totalBox,
+            totalKg: Math.round(b.totalKg * 100) / 100,
+            batches: Array.from(b.batches).sort((a, c) =>
+              a.localeCompare(c, undefined, { numeric: true })
+            ),
+            qc: b.qc,
+            outCount: b.outCount
+          }))
+          .sort((a, b) => a.binCode.localeCompare(b.binCode, undefined, { numeric: true }));
+
+        return {
+          key: item.key,
+          kodeItem: item.kodeItem,
+          namaBarang: item.namaBarang,
+          unit: item.unit,
+          beratPerBoxKg: item.beratPerBoxKg,
+          palletCount: item.palletSet.size,
+          rowCount: item.rowCount,
+          totalBox: item.totalBox,
+          totalKg: Math.round(item.totalKg * 100) / 100,
+          qc: item.qc,
+          locations
+        };
+      })
+      .sort((a, b) => b.totalBox - a.totalBox || a.namaBarang.localeCompare(b.namaBarang));
+
+    return {
+      itemSummaryList: list,
+      itemSummaryTotals: {
+        totalItems: list.length,
+        totalPallets: grandPalletSet.size,
+        totalBox: grandBox,
+        totalKg: Math.round(grandKg * 100) / 100,
+        totalBins: grandBinSet.size
+      },
+      summaryActiveCount: activeOnly.length,
+      summaryAllCount: filteredRecords.length,
+      effectiveSummaryScope: effectiveScope
+    };
+  }, [
+    filteredRecords,
+    selectedStockFilter,
+    itemSummaryStockScope,
+    itemWeightLookup,
+    masterWarehouses,
+    activeWarehouse,
+    suratJalanHistory
+  ]);
+
+  const handleToggleSummaryItemExpand = (itemKey: string) => {
+    setExpandedSummaryKeys((prev) => {
+      const next = new Set(prev);
+      if (next.has(itemKey)) {
+        next.delete(itemKey);
+      } else {
+        next.add(itemKey);
+      }
+      return next;
+    });
+  };
+
+  const handleJumpToBinFromSummary = (binCode: string) => {
+    if (!binCode || binCode === 'UNKNOWN') return;
+    if (binCode === 'BELUM PLOT') {
+      setSelectedOperFilter('PENDING_BIN');
+      setSelectedBinFilter('ALL');
+      setDisplayMode('flat');
+      return;
+    }
+    setSelectedBinFilter(binCode);
+    setDisplayMode('per_bin');
+    setExpandedBinCodes(new Set([binCode]));
+  };
+
+  const handleCopyItemSummary = async () => {
+    if (itemSummaryList.length === 0) return;
+    const scopeText =
+      effectiveSummaryScope === 'ACTIVE' ? 'Stok Aktif (Ada)' : 'Semua Data Terfilter';
+    const header = `SUMMARY STOK ITEM - ${scopeDisplayLabel} (${scopeText})`;
+    const divider = '----------------------------------------';
+    const lines: string[] = [header, divider];
+
+    itemSummaryList.forEach((item, idx) => {
+      const locRingkas = item.locations.map((l) => l.binCode).join(', ');
+      lines.push(
+        `${idx + 1}. ${item.namaBarang}${item.kodeItem && item.kodeItem !== '-' ? ` [${item.kodeItem}]` : ''}`
+      );
+      lines.push(
+        `   Total: ${item.palletCount} Pallet | ${item.totalBox.toLocaleString('id-ID')} ${item.unit} | ${item.totalKg.toLocaleString('id-ID')} Kg`
+      );
+      if (itemSummaryMode === 'detail') {
+        item.locations.forEach((loc) => {
+          const batchInfo = loc.batches.length > 0 ? ` | Batch: ${loc.batches.join(', ')}` : '';
+          lines.push(
+            `   - Bin ${loc.binCode}: ${loc.palletCount} Plt, ${loc.totalBox.toLocaleString('id-ID')} Box (${loc.totalKg.toLocaleString('id-ID')} Kg)${batchInfo}`
+          );
+        });
+      } else {
+        lines.push(`   Lokasi Bin (${item.locations.length}): ${locRingkas}`);
+      }
+    });
+
+    lines.push(divider);
+    lines.push(
+      `GRAND TOTAL: ${itemSummaryTotals.totalItems} Item | ${itemSummaryTotals.totalPallets} Pallet | ${itemSummaryTotals.totalBox.toLocaleString('id-ID')} Box | ${itemSummaryTotals.totalKg.toLocaleString('id-ID')} Kg | ${itemSummaryTotals.totalBins} Bin`
+    );
+
+    try {
+      await navigator.clipboard.writeText(lines.join('\n'));
+      setCopiedSummary(true);
+      setTimeout(() => setCopiedSummary(false), 2500);
+    } catch (err) {
+      console.error('Gagal menyalin summary:', err);
+    }
+  };
 
   // Selection handlers
   const handleToggleSelect = (id: string) => {
@@ -995,6 +1314,9 @@ export const PalletHistoryTable: React.FC<PalletHistoryTableProps> = ({
             </div>
             <div className="text-2xl font-bold font-mono tabular-nums text-slate-900 dark:text-white mt-1">
               {totalQty.toLocaleString('id-ID')} <span className="text-xs font-normal text-slate-500">Box</span>
+            </div>
+            <div className="text-[11px] font-mono font-semibold tabular-nums text-emerald-700 dark:text-emerald-400 mt-0.5">
+              {totalKgAll.toLocaleString('id-ID')} Kg
             </div>
           </div>
 
@@ -1273,6 +1595,365 @@ export const PalletHistoryTable: React.FC<PalletHistoryTableProps> = ({
             )}
           </div>
         </div>
+
+        {/* Summary Stok per Item (Ringkas & Detail: Nama Item, Qty Box, Berat Kg, Lokasi Bin) */}
+        {filteredRecords.length > 0 && (
+          <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 shadow-xs overflow-hidden">
+            {/* Header Bar */}
+            <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2.5 bg-slate-50/70 dark:bg-slate-800/40">
+              <button
+                type="button"
+                onClick={() => setIsItemSummaryOpen((prev) => !prev)}
+                className="flex items-center gap-2 text-left cursor-pointer group"
+              >
+                <div className="w-8 h-8 rounded-lg bg-blue-600/10 dark:bg-blue-500/20 text-blue-600 dark:text-blue-400 flex items-center justify-center shrink-0">
+                  <Package className="w-4 h-4" />
+                </div>
+                <div>
+                  <div className="flex items-center gap-2">
+                    <h3 className="text-xs sm:text-sm font-bold text-slate-900 dark:text-white group-hover:text-blue-600 dark:group-hover:text-blue-400 transition-colors">
+                      Summary Stok per Item ({scopeDisplayLabel})
+                    </h3>
+                    <span className="px-2 py-0.5 rounded-md text-[10px] font-mono font-bold bg-blue-100 dark:bg-blue-950/70 text-blue-700 dark:text-blue-300">
+                      {itemSummaryTotals.totalItems} Item
+                    </span>
+                  </div>
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400 font-mono tabular-nums">
+                    Total: <strong>{itemSummaryTotals.totalPallets} Pallet</strong> &middot;{' '}
+                    <strong>{itemSummaryTotals.totalBox.toLocaleString('id-ID')} Box</strong> &middot;{' '}
+                    <strong className="text-emerald-700 dark:text-emerald-400">
+                      {itemSummaryTotals.totalKg.toLocaleString('id-ID')} Kg
+                    </strong>{' '}
+                    &middot; <strong>{itemSummaryTotals.totalBins} Lokasi Bin</strong>
+                  </p>
+                </div>
+              </button>
+
+              <div className="flex flex-wrap items-center gap-2">
+                {isItemSummaryOpen && (
+                  <>
+                    {/* Scope: Stok Ada vs Semua */}
+                    {selectedStockFilter !== 'Habis' && (
+                      <div className="flex items-center p-0.5 bg-slate-200/70 dark:bg-slate-800 rounded-lg text-[11px] font-semibold">
+                        <button
+                          type="button"
+                          onClick={() => setItemSummaryStockScope('ACTIVE')}
+                          className={`px-2.5 py-1 rounded-md transition-colors cursor-pointer ${
+                            effectiveSummaryScope === 'ACTIVE'
+                              ? 'bg-white dark:bg-slate-900 text-emerald-700 dark:text-emerald-300 shadow-xs'
+                              : 'text-slate-600 dark:text-slate-400 hover:text-slate-900'
+                          }`}
+                          title="Hanya hitung pallet dengan status Stok Ada (aktif di gudang)"
+                        >
+                          Stok Ada ({summaryActiveCount})
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setItemSummaryStockScope('ALL')}
+                          className={`px-2.5 py-1 rounded-md transition-colors cursor-pointer ${
+                            effectiveSummaryScope === 'ALL'
+                              ? 'bg-white dark:bg-slate-900 text-blue-700 dark:text-blue-300 shadow-xs'
+                              : 'text-slate-600 dark:text-slate-400 hover:text-slate-900'
+                          }`}
+                          title="Hitung semua data terfilter termasuk pallet OUT / Habis"
+                        >
+                          Semua ({summaryAllCount})
+                        </button>
+                      </div>
+                    )}
+
+                    {/* Mode Switch: Ringkas vs Detail */}
+                    <div className="flex items-center p-0.5 bg-slate-200/70 dark:bg-slate-800 rounded-lg text-[11px] font-semibold">
+                      <button
+                        type="button"
+                        onClick={() => setItemSummaryMode('ringkas')}
+                        className={`px-2.5 py-1 rounded-md transition-colors cursor-pointer ${
+                          itemSummaryMode === 'ringkas'
+                            ? 'bg-white dark:bg-slate-900 text-blue-700 dark:text-blue-300 shadow-xs'
+                            : 'text-slate-600 dark:text-slate-400 hover:text-slate-900'
+                        }`}
+                        title="Tampilan ringkas 1 baris per item (klik baris untuk buka detail bin)"
+                      >
+                        Ringkas
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setItemSummaryMode('detail')}
+                        className={`px-2.5 py-1 rounded-md transition-colors cursor-pointer ${
+                          itemSummaryMode === 'detail'
+                            ? 'bg-white dark:bg-slate-900 text-blue-700 dark:text-blue-300 shadow-xs'
+                            : 'text-slate-600 dark:text-slate-400 hover:text-slate-900'
+                        }`}
+                        title="Tampilkan rincian lengkap jumlah Pallet, Box, Kg, Batch & QC per Lokasi Bin"
+                      >
+                        Detail per Lokasi
+                      </button>
+                    </div>
+
+                    {/* Copy Summary Button */}
+                    <button
+                      type="button"
+                      onClick={handleCopyItemSummary}
+                      disabled={itemSummaryList.length === 0}
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-[11px] font-semibold bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors cursor-pointer disabled:opacity-50"
+                      title="Salin ringkasan stok item ke clipboard (siap tempel ke WhatsApp / laporan)"
+                    >
+                      {copiedSummary ? (
+                        <>
+                          <Check className="w-3.5 h-3.5 text-emerald-600" />
+                          <span className="text-emerald-700 dark:text-emerald-400">Tersalin</span>
+                        </>
+                      ) : (
+                        <>
+                          <Copy className="w-3.5 h-3.5 text-slate-500" />
+                          <span>Salin</span>
+                        </>
+                      )}
+                    </button>
+                  </>
+                )}
+
+                <button
+                  type="button"
+                  onClick={() => setIsItemSummaryOpen((prev) => !prev)}
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-[11px] font-semibold text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-slate-800 transition-colors cursor-pointer"
+                >
+                  {isItemSummaryOpen ? (
+                    <>
+                      <span>Sembunyikan</span>
+                      <ChevronUp className="w-3.5 h-3.5" />
+                    </>
+                  ) : (
+                    <>
+                      <span>Tampilkan</span>
+                      <ChevronDown className="w-3.5 h-3.5" />
+                    </>
+                  )}
+                </button>
+              </div>
+            </div>
+
+            {/* Body */}
+            {isItemSummaryOpen && (
+              itemSummaryList.length === 0 ? (
+                <div className="px-4 py-6 text-center text-xs text-slate-500">
+                  Tidak ada stok aktif pada filter ini. Klik <strong>Semua ({summaryAllCount})</strong> untuk melihat ringkasan termasuk pallet yang sudah keluar.
+                </div>
+              ) : (
+                <div className="overflow-x-auto max-h-[460px] overflow-y-auto">
+                  <table className="w-full text-left text-xs border-collapse">
+                    <thead className="bg-slate-50 dark:bg-slate-800/90 sticky top-0 z-10 border-b border-slate-200 dark:border-slate-700 text-[11px] font-bold uppercase text-slate-600 dark:text-slate-300">
+                      <tr>
+                        <th className="py-2.5 px-3 text-center w-10">No</th>
+                        <th className="py-2.5 px-3 min-w-[220px]">Nama Item &amp; Kode</th>
+                        <th className="py-2.5 px-3 text-right whitespace-nowrap">Pallet</th>
+                        <th className="py-2.5 px-3 text-right whitespace-nowrap">Qty (Box)</th>
+                        <th className="py-2.5 px-3 text-right whitespace-nowrap">
+                          <span className="inline-flex items-center gap-1">
+                            <Scale className="w-3 h-3 text-emerald-600" />
+                            Berat (Kg)
+                          </span>
+                        </th>
+                        <th className="py-2.5 px-3 min-w-[240px]">Lokasi Bin</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                      {itemSummaryList.map((item, idx) => {
+                        const isDetailVisible =
+                          itemSummaryMode === 'detail' || expandedSummaryKeys.has(item.key);
+
+                        return (
+                          <React.Fragment key={item.key}>
+                            <tr
+                              onClick={() => handleToggleSummaryItemExpand(item.key)}
+                              className="hover:bg-blue-50/40 dark:hover:bg-blue-950/20 transition-colors cursor-pointer"
+                            >
+                              <td className="py-2.5 px-3 text-center font-mono text-slate-400 font-semibold">
+                                <div className="inline-flex items-center gap-1">
+                                  {isDetailVisible ? (
+                                    <ChevronDown className="w-3.5 h-3.5 text-blue-600" />
+                                  ) : (
+                                    <ChevronRight className="w-3.5 h-3.5 text-slate-400" />
+                                  )}
+                                  <span>{idx + 1}</span>
+                                </div>
+                              </td>
+                              <td className="py-2.5 px-3">
+                                <div className="font-bold text-slate-900 dark:text-white leading-snug">
+                                  {item.namaBarang}
+                                </div>
+                                <div className="flex flex-wrap items-center gap-1.5 mt-0.5">
+                                  {item.kodeItem && item.kodeItem !== '-' && (
+                                    <span className="font-mono text-[10px] text-blue-600 dark:text-blue-400 font-semibold">
+                                      {item.kodeItem}
+                                    </span>
+                                  )}
+                                  <span className="text-[10px] text-slate-400 font-mono">
+                                    @{item.beratPerBoxKg} Kg/{item.unit}
+                                  </span>
+                                  {(item.qc.HOLD > 0 || item.qc.BO > 0) && (
+                                    <span className="text-[10px] font-bold text-amber-700 dark:text-amber-300">
+                                      {item.qc.HOLD > 0 ? `· HOLD: ${item.qc.HOLD}` : ''}
+                                      {item.qc.BO > 0 ? ` · BO: ${item.qc.BO}` : ''}
+                                    </span>
+                                  )}
+                                </div>
+                              </td>
+                              <td className="py-2.5 px-3 text-right font-mono font-bold tabular-nums text-slate-700 dark:text-slate-200 whitespace-nowrap">
+                                {item.palletCount}{' '}
+                                <span className="text-[10px] font-normal text-slate-400">Plt</span>
+                              </td>
+                              <td className="py-2.5 px-3 text-right font-mono font-extrabold tabular-nums text-slate-900 dark:text-white whitespace-nowrap">
+                                {item.totalBox.toLocaleString('id-ID')}{' '}
+                                <span className="text-[10px] font-normal text-slate-400">
+                                  {item.unit}
+                                </span>
+                              </td>
+                              <td className="py-2.5 px-3 text-right font-mono font-extrabold tabular-nums text-emerald-700 dark:text-emerald-400 whitespace-nowrap">
+                                {item.totalKg.toLocaleString('id-ID')}{' '}
+                                <span className="text-[10px] font-normal text-slate-400">Kg</span>
+                              </td>
+                              <td
+                                className="py-2.5 px-3"
+                                onClick={(e) => e.stopPropagation()}
+                              >
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  {item.locations.map((loc) => (
+                                    <button
+                                      key={loc.binCode}
+                                      type="button"
+                                      onClick={() => handleJumpToBinFromSummary(loc.binCode)}
+                                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md font-mono text-[11px] font-bold bg-blue-50 hover:bg-blue-100 dark:bg-blue-950/60 dark:hover:bg-blue-900/70 text-blue-700 dark:text-blue-300 border border-blue-200 dark:border-blue-800 transition-colors cursor-pointer"
+                                      title={`Klik untuk filter langsung ke Bin ${loc.binCode} (${loc.palletCount} Pallet · ${loc.totalBox.toLocaleString('id-ID')} Box · ${loc.totalKg.toLocaleString('id-ID')} Kg)`}
+                                    >
+                                      <span>{loc.binCode}</span>
+                                      <span className="text-[10px] font-normal text-slate-500 dark:text-slate-400">
+                                        ({loc.totalBox.toLocaleString('id-ID')})
+                                      </span>
+                                    </button>
+                                  ))}
+                                </div>
+                              </td>
+                            </tr>
+
+                            {/* Detail Breakdown per Lokasi Bin */}
+                            {isDetailVisible && (
+                              <tr className="bg-slate-50/80 dark:bg-slate-800/30">
+                                <td colSpan={6} className="px-4 py-2.5">
+                                  <div className="pl-5 border-l-2 border-blue-400 dark:border-blue-600 space-y-1.5">
+                                    <div className="text-[10px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                                      Rincian Lokasi Bin ({item.locations.length} Bin) — {item.namaBarang}
+                                    </div>
+                                    <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-2">
+                                      {item.locations.map((loc) => (
+                                        <div
+                                          key={loc.binCode}
+                                          className="flex items-start justify-between gap-2 p-2.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700/80"
+                                        >
+                                          <div className="min-w-0 space-y-1">
+                                            <div className="flex flex-wrap items-center gap-1.5">
+                                              <button
+                                                type="button"
+                                                onClick={() => handleJumpToBinFromSummary(loc.binCode)}
+                                                className="inline-flex items-center gap-1 font-mono text-xs font-extrabold text-blue-700 dark:text-blue-300 hover:underline cursor-pointer"
+                                                title={`Buka rincian Bin ${loc.binCode}`}
+                                              >
+                                                <MapPin className="w-3 h-3 shrink-0" />
+                                                <span>{loc.binCode}</span>
+                                              </button>
+                                              <span className="text-[10px] font-semibold text-slate-400 truncate">
+                                                {loc.warehouseLabel}
+                                              </span>
+                                            </div>
+                                            <div className="flex flex-wrap items-center gap-2 font-mono text-[11px] tabular-nums">
+                                              <span className="font-bold text-slate-700 dark:text-slate-200">
+                                                {loc.palletCount} Plt
+                                              </span>
+                                              <span className="text-slate-300 dark:text-slate-600">&middot;</span>
+                                              <span className="font-bold text-slate-900 dark:text-white">
+                                                {loc.totalBox.toLocaleString('id-ID')} {item.unit}
+                                              </span>
+                                              <span className="text-slate-300 dark:text-slate-600">&middot;</span>
+                                              <span className="font-bold text-emerald-700 dark:text-emerald-400">
+                                                {loc.totalKg.toLocaleString('id-ID')} Kg
+                                              </span>
+                                            </div>
+                                            {loc.batches.length > 0 && (
+                                              <div className="text-[10px] text-slate-500 dark:text-slate-400 font-mono truncate">
+                                                Batch: {loc.batches.slice(0, 5).join(', ')}
+                                                {loc.batches.length > 5
+                                                  ? ` +${loc.batches.length - 5} lainnya`
+                                                  : ''}
+                                              </div>
+                                            )}
+                                            {(loc.qc.HOLD > 0 || loc.qc.BO > 0 || loc.outCount > 0) && (
+                                              <div className="flex flex-wrap items-center gap-1.5 text-[10px] font-bold">
+                                                {loc.qc.OK > 0 && (
+                                                  <span className="text-emerald-600 dark:text-emerald-400">
+                                                    OK: {loc.qc.OK}
+                                                  </span>
+                                                )}
+                                                {loc.qc.HOLD > 0 && (
+                                                  <span className="text-amber-600 dark:text-amber-400">
+                                                    HOLD: {loc.qc.HOLD}
+                                                  </span>
+                                                )}
+                                                {loc.qc.BO > 0 && (
+                                                  <span className="text-rose-600 dark:text-rose-400">
+                                                    BO: {loc.qc.BO}
+                                                  </span>
+                                                )}
+                                                {loc.outCount > 0 && (
+                                                  <span className="text-slate-500">
+                                                    OUT: {loc.outCount}
+                                                  </span>
+                                                )}
+                                              </div>
+                                            )}
+                                          </div>
+                                          <button
+                                            type="button"
+                                            onClick={() => handleJumpToBinFromSummary(loc.binCode)}
+                                            className="shrink-0 px-2 py-1 rounded-md text-[10px] font-bold text-blue-700 dark:text-blue-300 bg-blue-50 hover:bg-blue-100 dark:bg-blue-950/60 dark:hover:bg-blue-900/70 transition-colors cursor-pointer"
+                                          >
+                                            Lihat Bin
+                                          </button>
+                                        </div>
+                                      ))}
+                                    </div>
+                                  </div>
+                                </td>
+                              </tr>
+                            )}
+                          </React.Fragment>
+                        );
+                      })}
+                    </tbody>
+                    <tfoot className="bg-slate-100/90 dark:bg-slate-800/90 sticky bottom-0 border-t-2 border-slate-200 dark:border-slate-700 font-bold text-xs">
+                      <tr>
+                        <td colSpan={2} className="py-2.5 px-3 text-slate-800 dark:text-white uppercase text-[11px]">
+                          Grand Total ({itemSummaryTotals.totalItems} Jenis Item)
+                        </td>
+                        <td className="py-2.5 px-3 text-right font-mono tabular-nums text-slate-900 dark:text-white whitespace-nowrap">
+                          {itemSummaryTotals.totalPallets} Plt
+                        </td>
+                        <td className="py-2.5 px-3 text-right font-mono tabular-nums text-slate-900 dark:text-white whitespace-nowrap">
+                          {itemSummaryTotals.totalBox.toLocaleString('id-ID')} Box
+                        </td>
+                        <td className="py-2.5 px-3 text-right font-mono tabular-nums text-emerald-700 dark:text-emerald-400 whitespace-nowrap">
+                          {itemSummaryTotals.totalKg.toLocaleString('id-ID')} Kg
+                        </td>
+                        <td className="py-2.5 px-3 font-mono text-[11px] text-slate-600 dark:text-slate-300">
+                          Tersebar di {itemSummaryTotals.totalBins} Lokasi Bin
+                        </td>
+                      </tr>
+                    </tfoot>
+                  </table>
+                </div>
+              )
+            )}
+          </div>
+        )}
 
         {/* Content Render: Empty vs Per Bin vs Flat Table */}
         {filteredRecords.length === 0 ? (
