@@ -1152,6 +1152,44 @@ export async function savePoRequestsList(
 }
 
 // -------------------------------------------------------------
+// PORTAL ACCESS CREDENTIALS (HASHED PASSWORD SYNC ACROSS DEVICES)
+// -------------------------------------------------------------
+const PORTAL_ACCESS_DOC_ID = 'portal_access_config_v1';
+
+export function subscribeToPortalAccessConfig(
+  onUpdate: (config: import('../utils/portalAccess').PortalAccessConfig | null) => void
+): () => void {
+  const ref = doc(db, APP_SETTINGS_COLLECTION, PORTAL_ACCESS_DOC_ID);
+  const unsubscribe = onSnapshot(
+    ref,
+    (docSnap) => {
+      if (docSnap.exists()) {
+        onUpdate(docSnap.data() as import('../utils/portalAccess').PortalAccessConfig);
+      } else {
+        onUpdate(null);
+      }
+    },
+    (error) => {
+      console.error('Snapshot error for portal_access_config_v1:', error);
+    }
+  );
+  return unsubscribe;
+}
+
+export async function savePortalAccessConfig(
+  config: import('../utils/portalAccess').PortalAccessConfig
+): Promise<void> {
+  await runGuardedWrite(
+    OperationType.WRITE,
+    `${APP_SETTINGS_COLLECTION}/${PORTAL_ACCESS_DOC_ID}`,
+    async () => {
+      const ref = doc(db, APP_SETTINGS_COLLECTION, PORTAL_ACCESS_DOC_ID);
+      await setDoc(ref, sanitizeForFirestore(config));
+    }
+  );
+}
+
+// -------------------------------------------------------------
 // HIDDEN PALLET RECOVERY SNAPSHOTS (ROLLING AUTO-SNAPSHOTS IN CLOUD)
 // -------------------------------------------------------------
 const PALLET_RECOVERY_INDEX_DOC_ID = 'pallet_recovery_index_v1';

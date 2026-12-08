@@ -201,42 +201,42 @@ async function renderSingleLabelOnDoc(doc: jsPDF, record: PalletRecord): Promise
   doc.setFont('helvetica', 'bold');
   doc.text('PALLET TAG', 22, 13, { align: 'center' });
 
-  // Nomor Pallet Badge
-  doc.setFillColor(254, 240, 138); // yellow-200 / amber-200
-  doc.setDrawColor(15, 23, 42);
-  doc.setLineWidth(0.3);
+  // Nomor Pallet Badge (black & white for clean printing)
+  doc.setFillColor(255, 255, 255);
+  doc.setDrawColor(0, 0, 0);
+  doc.setLineWidth(0.35);
   doc.roundedRect(38, 8, 34, 7.5, 1, 1, 'FD');
-  doc.setTextColor(15, 23, 42);
+  doc.setTextColor(0, 0, 0);
   doc.setFontSize(9.5);
   doc.setFont('helvetica', 'bold');
   doc.text(`#${record.nomorPallet || 'PLT'}`, 55, 13.2, { align: 'center' });
 
   // Batch short code
-  doc.setTextColor(100, 116, 139);
+  doc.setTextColor(0, 0, 0);
   doc.setFontSize(7.5);
   doc.setFont('helvetica', 'normal');
   doc.text(`#${record.batchId.slice(-6)}`, 91, 12.8, { align: 'right' });
 
   // Divider
-  doc.setDrawColor(15, 23, 42);
+  doc.setDrawColor(0, 0, 0);
   doc.setLineWidth(0.5);
   doc.line(8, 17.5, 92, 17.5);
 
   // 2. Lokasi Bin Box with QR Code (y: 20 to 45)
-  doc.setFillColor(241, 245, 249); // slate-100
-  doc.setDrawColor(15, 23, 42);
+  doc.setFillColor(248, 250, 252);
+  doc.setDrawColor(0, 0, 0);
   doc.setLineWidth(0.5);
   doc.roundedRect(8, 20, 84, 24, 1.5, 1.5, 'FD');
 
   doc.setFontSize(7.5);
   doc.setFont('helvetica', 'bold');
-  doc.setTextColor(51, 65, 85);
+  doc.setTextColor(0, 0, 0);
   doc.text(resolveThermalWarehouseHeading(record), 34, 26, { align: 'center' });
 
   const displayBin = normalizeBinCode(record.lokasiBin) || '5A.01';
   doc.setFontSize(22);
   doc.setFont('helvetica', 'bold');
-  doc.setTextColor(15, 23, 42);
+  doc.setTextColor(29, 78, 216); // blue-700 for Lokasi Bin
   doc.text(displayBin, 34, 38, { align: 'center' });
 
   // Generate QR Code URL
@@ -274,14 +274,14 @@ async function renderSingleLabelOnDoc(doc: jsPDF, record: PalletRecord): Promise
 
   doc.setFontSize(7.5);
   doc.setFont('helvetica', 'bold');
-  doc.setTextColor(100, 116, 139);
+  doc.setTextColor(0, 0, 0);
   doc.text('KODE ITEM:', 11, 52.5);
 
-  doc.setTextColor(29, 78, 216); // blue-700
+  doc.setTextColor(0, 0, 0);
   doc.setFontSize(8.5);
   doc.text(record.kodeItem || '-', 90, 52.5, { align: 'right' });
 
-  doc.setTextColor(15, 23, 42);
+  doc.setTextColor(29, 78, 216); // blue-700 for Nama Item
   doc.setFontSize(9.5);
   doc.setFont('helvetica', 'bold');
   const splitName = doc.splitTextToSize(record.namaBarang, 80);
@@ -294,17 +294,17 @@ async function renderSingleLabelOnDoc(doc: jsPDF, record: PalletRecord): Promise
 
   doc.setFontSize(7);
   doc.setFont('helvetica', 'bold');
-  doc.setTextColor(100, 116, 139);
+  doc.setTextColor(0, 0, 0);
   doc.text('QTY DALAM PALLET', 11, 76);
 
   doc.setFontSize(13);
   doc.setFont('helvetica', 'bold');
-  doc.setTextColor(15, 23, 42);
+  doc.setTextColor(29, 78, 216); // blue-700 for Qty Box
   doc.text(`${record.qtyPallet.toLocaleString('id-ID')} ${record.unit}`, 11, 83);
 
   doc.setFontSize(7);
   doc.setFont('helvetica', 'bold');
-  doc.setTextColor(100, 116, 139);
+  doc.setTextColor(0, 0, 0);
   doc.text('TANGGAL INPUT', 54, 76);
 
   const formattedDate = new Date(record.submittedAt).toLocaleDateString('id-ID', {
@@ -316,7 +316,7 @@ async function renderSingleLabelOnDoc(doc: jsPDF, record: PalletRecord): Promise
   });
   doc.setFontSize(8);
   doc.setFont('helvetica', 'normal');
-  doc.setTextColor(30, 41, 59);
+  doc.setTextColor(0, 0, 0);
   doc.text(formattedDate, 54, 82.5);
 
   doc.line(8, 87, 92, 87);
@@ -330,18 +330,18 @@ async function renderSingleLabelOnDoc(doc: jsPDF, record: PalletRecord): Promise
   if (labelBatches.length > 1) {
     doc.setFontSize(6.5);
     doc.setFont('helvetica', 'bold');
-    doc.setTextColor(100, 116, 139);
+    doc.setTextColor(0, 0, 0);
     doc.text(`MULTI BATCH (${labelBatches.length} BATCH):`, 11, 93);
 
     labelBatches.slice(0, 3).forEach((b, bIdx) => {
       const yLine = 97.2 + bIdx * 3.8;
       doc.setFontSize(7.2);
       doc.setFont('helvetica', 'bold');
-      doc.setTextColor(29, 78, 216);
+      doc.setTextColor(0, 0, 0);
       doc.text(`${bIdx + 1}. ${b.noBatch || '-'}`, 11, yLine);
 
       doc.setFont('helvetica', 'bold');
-      doc.setTextColor(15, 23, 42);
+      doc.setTextColor(0, 0, 0);
       const s = (b.boxAwal || '').trim() || '-';
       const e = (b.boxAkhir || '').trim() || '-';
       doc.text(`Box ${s} - ${e}`, 90, yLine, { align: 'right' });
@@ -349,31 +349,31 @@ async function renderSingleLabelOnDoc(doc: jsPDF, record: PalletRecord): Promise
   } else {
     doc.setFontSize(7);
     doc.setFont('helvetica', 'bold');
-    doc.setTextColor(100, 116, 139);
+    doc.setTextColor(0, 0, 0);
     doc.text('NO. BATCH:', 11, 93.5);
 
     doc.setFontSize(8);
     doc.setFont('helvetica', 'bold');
-    doc.setTextColor(29, 78, 216);
+    doc.setTextColor(0, 0, 0);
     doc.text(record.noBatch || '-', 32, 93.5);
 
     doc.setFontSize(6.5);
-    doc.setTextColor(100, 116, 139);
+    doc.setTextColor(0, 0, 0);
     doc.text('RENTANG NO. BOX', 11, 99);
 
     doc.setFontSize(8);
     doc.setFont('helvetica', 'bold');
-    doc.setTextColor(15, 23, 42);
+    doc.setTextColor(0, 0, 0);
     const boxStart = record.boxAwal || record.batchAwal || '-';
     const boxEnd = record.boxAkhir || record.batchAkhir || '-';
     doc.text(`Box: ${boxStart}`, 11, 104);
 
     doc.setFont('helvetica', 'normal');
-    doc.setTextColor(100, 116, 139);
+    doc.setTextColor(0, 0, 0);
     doc.text('s/d', 50, 104, { align: 'center' });
 
     doc.setFont('helvetica', 'bold');
-    doc.setTextColor(15, 23, 42);
+    doc.setTextColor(0, 0, 0);
     doc.text(`Box: ${boxEnd}`, 90, 104, { align: 'right' });
   }
 
@@ -381,7 +381,7 @@ async function renderSingleLabelOnDoc(doc: jsPDF, record: PalletRecord): Promise
   if (record.keterangan) {
     doc.setFontSize(6.5);
     doc.setFont('helvetica', 'italic');
-    doc.setTextColor(100, 116, 139);
+    doc.setTextColor(0, 0, 0);
     doc.text(`Catatan: ${record.keterangan}`, 11, 108);
   }
 
@@ -548,19 +548,24 @@ export async function generateBinManifestPdfDoc(
   }
 
   // Left Header Text: ENLARGED EXTRA BOLD LOKASI BIN (up to 26pt, auto-fit before badge) & NAMA BARANG (16pt)
-  const binHeaderText = `LOKASI BIN: ${binCode.toUpperCase()}`;
+  const normalizedBinDisplay = (normalizeBinCode(binCode) || binCode).toUpperCase();
+  const binPrefixText = 'LOKASI BIN: ';
+  const binHeaderText = `${binPrefixText}${normalizedBinDisplay}`;
   const maxBinHeaderWidth = Math.min(badgeX, qrBoxX) - (margin + 6) - 4;
   let binFontSize = 26;
-  doc.setTextColor(15, 23, 42);
   doc.setFont('helvetica', 'bold');
   doc.setFontSize(binFontSize);
   while (binFontSize > 16 && doc.getTextWidth(binHeaderText) > maxBinHeaderWidth) {
     binFontSize -= 1;
     doc.setFontSize(binFontSize);
   }
-  doc.text(binHeaderText, margin + 6, margin + 17);
+  doc.setTextColor(0, 0, 0);
+  doc.text(binPrefixText, margin + 6, margin + 17);
+  const binPrefixWidth = doc.getTextWidth(binPrefixText);
+  doc.setTextColor(29, 78, 216); // blue-700 for Lokasi Bin code (e.g. 5A.01)
+  doc.text(normalizedBinDisplay, margin + 6 + binPrefixWidth, margin + 17);
 
-  doc.setTextColor(15, 23, 42);
+  doc.setTextColor(29, 78, 216); // blue-700 for top Nama Item
   doc.setFontSize(16);
   doc.setFont('helvetica', 'bold');
   const splitItemName = doc.splitTextToSize(dominantItemName.toUpperCase(), contentWidth - 48);
@@ -570,23 +575,35 @@ export async function generateBinManifestPdfDoc(
   let currentY = margin + headerHeight + 3;
   const metricsHeight = 8.5;
   doc.setFillColor(255, 255, 255);
-  doc.setDrawColor(15, 23, 42);
+  doc.setDrawColor(0, 0, 0);
   doc.setLineWidth(0.4);
   doc.rect(margin, currentY, contentWidth, metricsHeight, 'FD');
 
-  doc.setTextColor(15, 23, 42);
+  doc.setTextColor(0, 0, 0);
   doc.setFontSize(9);
   doc.setFont('helvetica', 'bold');
   doc.text(`Total Pallet: ${uniqueActivePallets} Pallet`, margin + 5, currentY + 5.8);
-  doc.text(`Total Muatan: ${totalActiveQty.toLocaleString('id-ID')} Box`, margin + 46, currentY + 5.8);
+
+  const totalMuatanLabel = 'Total Muatan: ';
+  doc.setTextColor(0, 0, 0);
+  doc.text(totalMuatanLabel, margin + 46, currentY + 5.8);
+  const totalMuatanLabelWidth = doc.getTextWidth(totalMuatanLabel);
+  doc.setTextColor(29, 78, 216); // blue-700 for Qty Box summary
+  doc.text(
+    `${totalActiveQty.toLocaleString('id-ID')} Box`,
+    margin + 46 + totalMuatanLabelWidth,
+    currentY + 5.8
+  );
+
+  doc.setTextColor(0, 0, 0);
   doc.text(`Item Aktif: ${sortedActiveRecords.length} Baris`, margin + 98, currentY + 5.8);
 
   if (pickedRecords.length > 0) {
-    doc.setTextColor(180, 83, 9); // amber-700
+    doc.setTextColor(0, 0, 0);
     doc.text(`Diambil: ${pickedRecords.length} Pallet`, margin + 138, currentY + 5.8);
   } else {
     doc.setFont('helvetica', 'normal');
-    doc.setTextColor(71, 85, 105);
+    doc.setTextColor(0, 0, 0);
     doc.text(`Waktu Cetak: ${new Date().toLocaleString('id-ID')}`, margin + 138, currentY + 5.8);
   }
 
@@ -671,34 +688,35 @@ export async function generateBinManifestPdfDoc(
 
       // Col 1: No
       doc.setFont('helvetica', 'bold');
-      doc.setTextColor(71, 85, 105);
+      doc.setTextColor(0, 0, 0);
       doc.setFontSize(8.5);
       doc.text(String(i + 1), 12, currentY + 5.3, { align: 'center' });
 
       // Col 2: No Pallet
       doc.setFont('helvetica', 'bold');
-      doc.setTextColor(15, 23, 42);
+      doc.setTextColor(0, 0, 0);
       doc.text(r.nomorPallet || '-', 18, currentY + 5.3);
 
-      // Col 3: Kode Item (8pt bold blue, starts at 36, clear gap before divider at 76)
+      // Col 3: Kode Item (solid black, starts at 36, clear gap before divider at 76)
       doc.setFont('helvetica', 'bold');
       doc.setFontSize(8);
-      doc.setTextColor(29, 78, 216);
+      doc.setTextColor(0, 0, 0);
       doc.text(r.kodeItem || '-', 36, currentY + 5.3);
 
       // Col 4: Nama Barang (Starts at 79 after vertical divider line at 76)
       doc.setFont('helvetica', 'normal');
       doc.setFontSize(8.5);
-      doc.setTextColor(15, 23, 42);
+      doc.setTextColor(0, 0, 0);
       const name = r.namaBarang.length > 28 ? r.namaBarang.substring(0, 26) + '...' : r.namaBarang;
       doc.text(name, 79, currentY + 5.3);
 
       // Col 5: Qty
       doc.setFont('helvetica', 'bold');
+      doc.setTextColor(0, 0, 0);
       doc.text(`${r.qtyPallet} ${r.unit}`, 126, currentY + 5.3);
 
-      // Col 6: No. Batch
-      doc.setTextColor(29, 78, 216);
+      // Col 6: No. Batch (solid black)
+      doc.setTextColor(0, 0, 0);
       const binBatches = getPalletBatches(r);
       if (binBatches.length > 1) {
         doc.setFontSize(7);
@@ -712,7 +730,7 @@ export async function generateBinManifestPdfDoc(
 
       // Col 7: No. Box (Awal - Akhir) - Centered at 179
       doc.setFont('helvetica', 'normal');
-      doc.setTextColor(30, 41, 59);
+      doc.setTextColor(0, 0, 0);
       if (binBatches.length > 1) {
         doc.setFontSize(7.5);
         binBatches.slice(0, 2).forEach((b, bIdx) => {
@@ -812,30 +830,31 @@ export async function generateBinManifestPdfDoc(
 
       // No
       doc.setFont('helvetica', 'bold');
-      doc.setTextColor(100, 116, 139);
+      doc.setTextColor(0, 0, 0);
       doc.text(String(i + 1), 12, currentY + 4.5, { align: 'center' });
 
       // No Pallet
-      doc.setTextColor(15, 23, 42);
+      doc.setTextColor(0, 0, 0);
       doc.text(r.nomorPallet || '-', 18, currentY + 4.5);
 
       // Kode Item
-      doc.setTextColor(29, 78, 216);
+      doc.setTextColor(0, 0, 0);
       doc.text(r.kodeItem || '-', 36, currentY + 4.5);
 
       // Nama Barang
       doc.setFont('helvetica', 'normal');
-      doc.setTextColor(15, 23, 42);
+      doc.setTextColor(0, 0, 0);
       const name = r.namaBarang.length > 24 ? r.namaBarang.substring(0, 22) + '...' : r.namaBarang;
       doc.text(name, 74, currentY + 4.5);
 
       // Qty
       doc.setFont('helvetica', 'bold');
+      doc.setTextColor(0, 0, 0);
       doc.text(`${r.qtyPallet} ${r.unit}`, 119, currentY + 4.5);
 
       // Batch & Box
       doc.setFont('helvetica', 'normal');
-      doc.setTextColor(71, 85, 105);
+      doc.setTextColor(0, 0, 0);
       const batchBoxCompact = doc.splitTextToSize(
         `${formatPalletBatchNumbers(r)} (${formatPalletBoxRanges(r)})`,
         24
@@ -844,12 +863,12 @@ export async function generateBinManifestPdfDoc(
 
       // Tujuan
       doc.setFont('helvetica', 'bold');
-      doc.setTextColor(5, 150, 105); // emerald-600
+      doc.setTextColor(0, 0, 0);
       doc.text(r.tujuanPengambilan || '-', 158, currentY + 4.5);
 
       // Tanggal Pengambilan
       doc.setFont('helvetica', 'normal');
-      doc.setTextColor(71, 85, 105);
+      doc.setTextColor(0, 0, 0);
       let dateDisplay = '-';
       if (r.tanggalPengambilan) {
         try {

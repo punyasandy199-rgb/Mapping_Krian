@@ -24,7 +24,11 @@ import {
   LayoutGrid,
   Settings2,
   FileText,
-  ClipboardList
+  ClipboardList,
+  Lock,
+  ShieldCheck,
+  KeyRound,
+  LogOut
 } from 'lucide-react';
 
 interface LocationPortalViewProps {
@@ -41,6 +45,10 @@ interface LocationPortalViewProps {
   isDarkMode: boolean;
   onToggleDarkMode: () => void;
   onSecretBrandTap?: () => void;
+  isPortalAuthenticated?: boolean;
+  authenticatedUsername?: string | null;
+  onOpenChangePassword?: () => void;
+  onLogoutPortal?: () => void;
 }
 
 type MaintenanceTarget = {
@@ -79,7 +87,11 @@ export const LocationPortalView: React.FC<LocationPortalViewProps> = ({
   isCloudConnected,
   isDarkMode,
   onToggleDarkMode,
-  onSecretBrandTap
+  onSecretBrandTap,
+  isPortalAuthenticated = false,
+  authenticatedUsername = null,
+  onOpenChangePassword,
+  onLogoutPortal
 }) => {
   const [maintenanceModal, setMaintenanceModal] = useState<MaintenanceTarget>(null);
 
@@ -175,8 +187,39 @@ export const LocationPortalView: React.FC<LocationPortalViewProps> = ({
             </span>
           </div>
 
-          {/* Zone 3: Quick Master Gudang & Theme Control */}
-          <div className="flex items-center gap-2 sm:gap-3 shrink-0">
+          {/* Zone 3: Quick Master Gudang, Session Access Controls & Theme Control */}
+          <div className="flex items-center gap-2 sm:gap-2.5 shrink-0">
+            {isPortalAuthenticated && authenticatedUsername && (
+              <div className="hidden sm:flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-emerald-50 dark:bg-emerald-950/50 border border-emerald-200 dark:border-emerald-800 text-xs font-bold text-emerald-700 dark:text-emerald-300">
+                <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
+                <span className="font-mono">{authenticatedUsername}</span>
+              </div>
+            )}
+
+            {isPortalAuthenticated && onOpenChangePassword && (
+              <button
+                type="button"
+                onClick={onOpenChangePassword}
+                className="flex items-center gap-1.5 px-2.5 py-2 text-xs font-semibold rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                title="Ubah Username / Password Akses Gudang"
+              >
+                <KeyRound className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
+                <span className="hidden md:inline">Ubah Password</span>
+              </button>
+            )}
+
+            {isPortalAuthenticated && onLogoutPortal && (
+              <button
+                type="button"
+                onClick={onLogoutPortal}
+                className="flex items-center gap-1.5 px-2.5 py-2 text-xs font-semibold rounded-lg border border-rose-200 dark:border-rose-900/70 bg-rose-50 dark:bg-rose-950/40 text-rose-700 dark:text-rose-300 hover:bg-rose-100 dark:hover:bg-rose-950/70 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                title="Kunci Akses / Keluar Sesi Login"
+              >
+                <LogOut className="w-3.5 h-3.5" />
+                <span className="hidden sm:inline">Keluar</span>
+              </button>
+            )}
+
             <button
               type="button"
               onClick={onOpenWarehouseManagement}
@@ -301,6 +344,7 @@ export const LocationPortalView: React.FC<LocationPortalViewProps> = ({
                           {groupRecordsCount} Data · {groupActiveBinsCount} Bin · {totalSuratJalan} SJ
                         </div>
                         <span className="inline-flex items-center gap-1.5 text-xs font-bold text-white group-hover:translate-x-0.5 transition-transform whitespace-nowrap shrink-0">
+                          {!isPortalAuthenticated && <Lock className="w-3.5 h-3.5 text-blue-100" />}
                           <span>Buka Lokasi Bin</span>
                           <ArrowRight className="w-4 h-4" />
                         </span>
@@ -366,6 +410,12 @@ export const LocationPortalView: React.FC<LocationPortalViewProps> = ({
                 <h2 className="text-lg sm:text-xl font-extrabold tracking-tight text-slate-950 dark:text-white text-center">
                   Penerbitan Surat Jalan Manual
                 </h2>
+                {!isPortalAuthenticated && (
+                  <span className="inline-flex items-center gap-1 text-[11px] font-bold text-slate-500 dark:text-slate-400 shrink-0">
+                    <Lock className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
+                    <span className="hidden sm:inline">Perlu Login</span>
+                  </span>
+                )}
                 <ArrowRight className="w-5 h-5 text-blue-600 dark:text-blue-400 group-hover:translate-x-1 transition-transform shrink-0" />
               </button>
 

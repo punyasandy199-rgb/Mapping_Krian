@@ -55,20 +55,20 @@ export const ThermalLabelCard: React.FC<ThermalLabelCardProps> = ({
             <span className="text-xs font-black uppercase tracking-widest bg-slate-900 text-white px-2 py-0.5 rounded">
               PALLET TAG
             </span>
-            <span className="text-sm font-extrabold font-mono text-slate-900 bg-amber-200 px-2.5 py-0.5 rounded border border-slate-900">
+            <span className="text-sm font-extrabold font-mono text-black bg-white px-2.5 py-0.5 rounded border border-slate-900">
               #{record.nomorPallet || 'PALLET'}
             </span>
           </div>
-          <span className="text-[11px] font-bold text-slate-600 font-mono">
+          <span className="text-[11px] font-bold text-black font-mono">
             #{record.batchId.slice(-6)}
           </span>
         </div>
 
         {/* Big Bin Location Section with QR Code */}
-        <div className="bg-slate-100 border-2 border-slate-900 rounded p-2.5 mb-3 flex items-center justify-between gap-3">
+        <div className="bg-slate-50 border-2 border-slate-900 rounded p-2.5 mb-3 flex items-center justify-between gap-3">
           <div className="flex-1 text-center">
-            <div className="text-[11px] font-bold tracking-wider text-slate-700 uppercase flex items-center justify-center gap-1">
-              <MapPin className="w-3.5 h-3.5 text-blue-600" />
+            <div className="text-[11px] font-bold tracking-wider text-black uppercase flex items-center justify-center gap-1">
+              <MapPin className="w-3.5 h-3.5 text-black" />
               {(() => {
                 const whShort = resolveBinWarehouseDisplayLabel(
                   record.lokasiBin || '',
@@ -80,7 +80,7 @@ export const ThermalLabelCard: React.FC<ThermalLabelCardProps> = ({
                 return whShort ? `LOKASI BIN ${whShort}` : 'LOKASI BIN GUDANG';
               })()}
             </div>
-            <div className="text-3xl font-black tracking-widest font-mono text-slate-950 mt-0.5">
+            <div className="text-3xl font-black tracking-widest font-mono text-blue-700 mt-0.5">
               {normalizeBinCode(record.lokasiBin) || '5A.01'}
             </div>
           </div>
@@ -104,14 +104,14 @@ export const ThermalLabelCard: React.FC<ThermalLabelCardProps> = ({
         {/* Item Details: Kode Item & Nama Barang */}
         <div className="mb-3 bg-slate-50 border border-slate-200 p-2.5 rounded">
           <div className="flex items-center justify-between text-[11px] font-mono mb-1">
-            <span className="text-slate-500 font-semibold uppercase flex items-center gap-1">
-              <Tag className="w-3 h-3 text-slate-400" /> KODE ITEM:
+            <span className="text-black font-semibold uppercase flex items-center gap-1">
+              <Tag className="w-3 h-3 text-black" /> KODE ITEM:
             </span>
-            <span className="font-extrabold text-blue-700 bg-white px-2 py-0.5 rounded border border-blue-200">
+            <span className="font-extrabold text-black bg-white px-2 py-0.5 rounded border border-slate-400">
               {record.kodeItem || '-'}
             </span>
           </div>
-          <div className="text-base font-black text-slate-950 leading-snug">
+          <div className="text-base font-black text-blue-700 leading-snug">
             {record.namaBarang}
           </div>
         </div>
@@ -119,19 +119,19 @@ export const ThermalLabelCard: React.FC<ThermalLabelCardProps> = ({
         {/* Qty & Unit */}
         <div className="grid grid-cols-2 gap-2 border-y border-slate-300 py-2.5 mb-3">
           <div>
-            <div className="text-[10px] font-bold uppercase text-slate-500 flex items-center gap-1">
-              <Layers className="w-3 h-3 text-slate-400" /> QTY DALAM PALLET
+            <div className="text-[10px] font-bold uppercase text-black flex items-center gap-1">
+              <Layers className="w-3 h-3 text-black" /> QTY DALAM PALLET
             </div>
-            <div className="text-2xl font-black text-slate-950 font-mono tabular-nums">
+            <div className="text-2xl font-black text-blue-700 font-mono tabular-nums">
               {record.qtyPallet.toLocaleString('id-ID')}{' '}
-              <span className="text-sm font-bold text-slate-700">{record.unit}</span>
+              <span className="text-sm font-bold text-blue-700">{record.unit}</span>
             </div>
           </div>
           <div>
-            <div className="text-[10px] font-bold uppercase text-slate-500 flex items-center gap-1">
-              <Calendar className="w-3 h-3 text-slate-400" /> TANGGAL INPUT
+            <div className="text-[10px] font-bold uppercase text-black flex items-center gap-1">
+              <Calendar className="w-3 h-3 text-black" /> TANGGAL INPUT
             </div>
-            <div className="text-xs font-semibold text-slate-800 font-mono mt-1">
+            <div className="text-xs font-semibold text-black font-mono mt-1">
               {formattedDate}
             </div>
           </div>
@@ -144,8 +144,8 @@ export const ThermalLabelCard: React.FC<ThermalLabelCardProps> = ({
             return (
               <div className="bg-slate-50 border border-slate-200 rounded p-2 mb-3 space-y-1.5">
                 <div className="flex items-center justify-between border-b border-slate-200 pb-1">
-                  <span className="text-[10px] font-bold uppercase text-slate-500 flex items-center gap-1">
-                    <Hash className="w-3 h-3 text-slate-400" /> {batches.length} BATCH DALAM PALLET INI
+                  <span className="text-[10px] font-bold uppercase text-black flex items-center gap-1">
+                    <Hash className="w-3 h-3 text-black" /> {batches.length} BATCH DALAM PALLET INI
                   </span>
                 </div>
                 <div className="space-y-1">
@@ -154,10 +154,10 @@ export const ThermalLabelCard: React.FC<ThermalLabelCardProps> = ({
                       key={bIdx}
                       className="flex items-center justify-between text-[11px] font-mono bg-white px-2 py-1 rounded border border-slate-200"
                     >
-                      <span className="font-black text-blue-700">
+                      <span className="font-black text-black">
                         #{bIdx + 1}: {b.noBatch || '-'}
                       </span>
-                      <span className="font-bold text-slate-800">
+                      <span className="font-bold text-black">
                         Box {b.boxAwal || '-'} s/d {b.boxAkhir || '-'}
                       </span>
                     </div>
@@ -170,29 +170,29 @@ export const ThermalLabelCard: React.FC<ThermalLabelCardProps> = ({
             <div className="bg-slate-50 border border-slate-200 rounded p-2 mb-3">
               {/* No. Batch */}
               <div className="flex items-center justify-between pb-1.5 mb-1.5 border-b border-slate-200">
-                <span className="text-[10px] font-bold uppercase text-slate-500 flex items-center gap-1">
-                  <Hash className="w-3 h-3 text-slate-400" /> NO. BATCH:
+                <span className="text-[10px] font-bold uppercase text-black flex items-center gap-1">
+                  <Hash className="w-3 h-3 text-black" /> NO. BATCH:
                 </span>
-                <span className="text-xs font-mono font-black text-blue-700 bg-white px-2 py-0.5 rounded border border-blue-200">
+                <span className="text-xs font-mono font-black text-black bg-white px-2 py-0.5 rounded border border-slate-400">
                   {record.noBatch || '-'}
                 </span>
               </div>
 
               {/* Rentang No. Box */}
               <div>
-                <div className="text-[10px] font-bold uppercase text-slate-500 flex items-center gap-1 mb-1">
-                  <Box className="w-3 h-3 text-slate-400" /> RENTANG NO. BOX
+                <div className="text-[10px] font-bold uppercase text-black flex items-center gap-1 mb-1">
+                  <Box className="w-3 h-3 text-black" /> RENTANG NO. BOX
                 </div>
-                <div className="flex items-center justify-between text-xs font-mono font-bold text-slate-900">
+                <div className="flex items-center justify-between text-xs font-mono font-bold text-black">
                   <div>
-                    <span className="text-[10px] font-normal text-slate-500 block">No. Box Awal</span>
+                    <span className="text-[10px] font-normal text-black block">No. Box Awal</span>
                     <span className="bg-white px-2 py-0.5 rounded border border-slate-300">
                       {record.boxAwal || record.batchAwal || '-'}
                     </span>
                   </div>
-                  <span className="text-slate-400 font-normal">s/d</span>
+                  <span className="text-black font-normal">s/d</span>
                   <div>
-                    <span className="text-[10px] font-normal text-slate-500 block text-right">No. Box Akhir</span>
+                    <span className="text-[10px] font-normal text-black block text-right">No. Box Akhir</span>
                     <span className="bg-white px-2 py-0.5 rounded border border-slate-300">
                       {record.boxAkhir || record.batchAkhir || '-'}
                     </span>
@@ -204,7 +204,7 @@ export const ThermalLabelCard: React.FC<ThermalLabelCardProps> = ({
         })()}
 
         {record.keterangan && (
-          <div className="text-[11px] text-slate-600 mb-2 italic">
+          <div className="text-[11px] text-black mb-2 italic">
             Catatan: {record.keterangan}
           </div>
         )}

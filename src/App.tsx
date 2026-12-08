@@ -59,6 +59,17 @@ import {
   PendingDeletePrompt
 } from './components/SecurityRecoveryModals';
 import {
+  PortalLoginModal,
+  ChangePortalPasswordModal
+} from './components/PortalAccessModals';
+import {
+  PortalAccessConfig,
+  isValidPortalAccessConfig,
+  loadSavedPortalAccessConfig,
+  normalizePortalUsername,
+  persistPortalAccessConfigLocal
+} from './utils/portalAccess';
+import {
   GoogleSheetsSyncView,
   SyncActivityLogItem
 } from './components/GoogleSheetsSyncView';
@@ -132,6 +143,8 @@ import {
   saveSheetsBridgeConfig,
   subscribeToPoRequests,
   savePoRequestsList,
+  subscribeToPortalAccessConfig,
+  savePortalAccessConfig,
   PalletRecoverySnapshot,
   savePalletRecoverySnapshotCloud,
   mergePendingPalletWrites,
@@ -159,7 +172,9 @@ import {
   ClipboardCheck,
   Building2,
   CalendarClock,
-  FileSpreadsheet
+  FileSpreadsheet,
+  KeyRound,
+  LogOut
 } from 'lucide-react';
 
 // Storage Keys
@@ -649,8 +664,62 @@ export default function App() {
     action: () => Promise<void> | void;
     resolve: (confirmed: boolean) => void;
   } | null>(null);
+
+  // Portal Access Control (SJA 3, Gd. 137, Gd. KRIAN & Penerbitan Surat Jalan Manual)
+  // Active login session is kept strictly in React memory (not localStorage/sessionStorage).
+  const [portalAccessConfig, setPortalAccessConfig] = useState<PortalAccessConfig>(
+    loadSavedPortalAccessConfig
+  );
+  const [portalAuthUser, setPortalAuthUser] = useState<string | null>(null);
+  const [pendingPortalLoginLabel, setPendingPortalLoginLabel] = useState<string | null>(null);
+  const pendingPortalActionRef = useRef<(() => void) | null>(null);
+  const [isChangePasswordOpen, setIsChangePasswordOpen] = useState<boolean>(false);
+
   const secretTapRef = useRef<{ count: number; lastTs: number }>({ count: 0, lastTs: 0 });
   const [currentBatch, setCurrentBatch] = useState<BatchSubmission | null>(null);
+
+  const requirePortalAccess = useCallback(
+    (targetLabel: string, action: () => void) => {
+      if (portalAuthUser) {
+        action();
+        return;
+      }
+      pendingPortalActionRef.current = action;
+      setPendingPortalLoginLabel(targetLabel);
+    },
+    [portalAuthUser]
+  );
+
+  const handleCancelPortalLogin = useCallback(() => {
+    pendingPortalActionRef.current = null;
+    setPendingPortalLoginLabel(null);
+  }, []);
+
+  const handlePortalLoginSuccess = useCallback((authenticatedUsername: string) => {
+    setPortalAuthUser(authenticatedUsername);
+    setPendingPortalLoginLabel(null);
+    const nextAction = pendingPortalActionRef.current;
+    pendingPortalActionRef.current = null;
+    nextAction?.();
+  }, []);
+
+  const handleLogoutPortal = useCallback(() => {
+    pendingPortalActionRef.current = null;
+    setPendingPortalLoginLabel(null);
+    setPortalAuthUser(null);
+    setPortalLocationGroup(null);
+    setActiveWarehouseId(null);
+    setIsMasterModalOpen(false);
+    setIsMobileMenuOpen(false);
+    setIsChangePasswordOpen(false);
+  }, []);
+
+  const handleSavePortalAccessConfig = useCallback(async (nextConfig: PortalAccessConfig) => {
+    setPortalAccessConfig(nextConfig);
+    persistPortalAccessConfigLocal(nextConfig);
+    setPortalAuthUser(nextConfig.username);
+    await savePortalAccessConfig(nextConfig);
+  }, []);
 
   const captureRecoverySnapshot = useCallback(
     async (targetRecords: PalletRecord[], reason: string, syncToCloud: boolean = true) => {
@@ -1047,6 +1116,20 @@ export default function App() {
       }
     });
 
+    // 9c. Subscribe to Hashed Portal Access Credentials (zero boot-time writes)
+    const unsubscribePortalAccess = subscribeToPortalAccessConfig((cloudCfg) => {
+      if (isValidPortalAccessConfig(cloudCfg)) {
+        const normalizedCfg: PortalAccessConfig = {
+          username: normalizePortalUsername(cloudCfg.username),
+          salt: cloudCfg.salt,
+          passwordHash: cloudCfg.passwordHash.toLowerCase(),
+          updatedAt: typeof cloudCfg.updatedAt === 'string' ? cloudCfg.updatedAt : ''
+        };
+        setPortalAccessConfig(normalizedCfg);
+        persistPortalAccessConfigLocal(normalizedCfg);
+      }
+    });
+
     // 10. Subscribe to Shared Google Sheets Bridge Settings (for 24/7 no-login operator sync)
     const unsubscribeBridge = subscribeToSheetsBridgeConfig((cfg) => {
       if (!cfg) return;
@@ -1100,6 +1183,7 @@ export default function App() {
       unsubscribeSuratJalan();
       unsubscribeWarehouses();
       unsubscribePoRequests();
+      unsubscribePortalAccess();
       unsubscribeBridge();
     };
   }, [reconcileMasterCollection]);
@@ -3200,6 +3284,19 @@ export default function App() {
 
   const sharedSecurityModals = (
     <>
+      <PortalLoginModal
+        isOpen={Boolean(pendingPortalLoginLabel)}
+        targetLabel={pendingPortalLoginLabel || 'Akses Gudang'}
+        accessConfig={portalAccessConfig}
+        onCancel={handleCancelPortalLogin}
+        onLoginSuccess={handlePortalLoginSuccess}
+      />
+      <ChangePortalPasswordModal
+        isOpen={Boolean(portalAuthUser) && isChangePasswordOpen}
+        accessConfig={portalAccessConfig}
+        onClose={() => setIsChangePasswordOpen(false)}
+        onSaveConfig={handleSavePortalAccessConfig}
+      />
       <DeletePasswordModal
         prompt={pendingDeletePrompt}
         onCancel={handleCancelDeletePassword}
@@ -3335,61 +3432,74 @@ export default function App() {
     );
   }
 
-  // PORTAL VIEW (Level 1 SJA 3 / Gd. 137 / Gd. KRIAN -> langsung masuk Lokasi Bin & pilihan gudang di atas)
-  if (!activeWarehouse) {
+  // PORTAL VIEW (Level 1 SJA 3 / Gd. 137 / Gd. KRIAN -> membutuhkan login SJA3; Monitoring PO terbuka tanpa login)
+  if (!activeWarehouse || !portalAuthUser) {
     return (
       <>
         <LocationPortalView
           masterWarehouses={masterWarehouses}
-          selectedLocationGroup={portalLocationGroup}
+          selectedLocationGroup={portalAuthUser ? portalLocationGroup : null}
           onSelectLocationGroup={(group) => {
             if (!group) {
               setPortalLocationGroup(null);
               return;
             }
-            const groupActiveList = masterWarehouses
-              .filter((w) => w.locationGroup === group && w.status === 'ACTIVE')
-              .sort((a, b) =>
-                (a.namaGudang || a.kodeGudang).localeCompare(
-                  b.namaGudang || b.kodeGudang,
-                  undefined,
-                  { numeric: true }
-                )
-              );
-            if (groupActiveList.length > 0) {
-              setPortalLocationGroup(group);
-              setActiveWarehouseId(groupActiveList[0].id);
-              setActiveTab('bin_map');
-            } else {
-              setPortalLocationGroup(group);
-            }
+            requirePortalAccess(`Gudang ${group}`, () => {
+              const groupActiveList = masterWarehouses
+                .filter((w) => w.locationGroup === group && w.status === 'ACTIVE')
+                .sort((a, b) =>
+                  (a.namaGudang || a.kodeGudang).localeCompare(
+                    b.namaGudang || b.kodeGudang,
+                    undefined,
+                    { numeric: true }
+                  )
+                );
+              if (groupActiveList.length > 0) {
+                setPortalLocationGroup(group);
+                setActiveWarehouseId(groupActiveList[0].id);
+                setActiveTab('bin_map');
+              } else {
+                setPortalLocationGroup(group);
+              }
+            });
           }}
           onSelectWarehouse={(wh) => {
-            setActiveWarehouseId(wh.id);
-            setPortalLocationGroup(wh.locationGroup);
-            setActiveTab('bin_map');
+            requirePortalAccess(`${wh.locationGroup} — ${wh.namaGudang}`, () => {
+              setActiveWarehouseId(wh.id);
+              setPortalLocationGroup(wh.locationGroup);
+              setActiveTab('bin_map');
+            });
           }}
           onOpenSuratJalan={() => {
-            const defaultWh =
-              masterWarehouses.find((w) => w.status === 'ACTIVE') || masterWarehouses[0];
-            if (defaultWh) {
-              setPortalLocationGroup(defaultWh.locationGroup);
-              setActiveWarehouseId(defaultWh.id);
-              setActiveTab('surat_jalan');
-            }
+            requirePortalAccess('Penerbitan Surat Jalan Manual', () => {
+              const defaultWh =
+                masterWarehouses.find((w) => w.status === 'ACTIVE') || masterWarehouses[0];
+              if (defaultWh) {
+                setPortalLocationGroup(defaultWh.locationGroup);
+                setActiveWarehouseId(defaultWh.id);
+                setActiveTab('surat_jalan');
+              }
+            });
           }}
           onOpenPoMonitoring={() => {
+            // Akses Monitoring Permintaan PO SJA 3 dibiarkan terbuka tanpa login
             setIsPoMonitoringStandalone(true);
           }}
-          onOpenWarehouseManagement={() => openMasterModal('gudang')}
+          onOpenWarehouseManagement={() =>
+            requirePortalAccess('Kelola Master Gudang', () => openMasterModal('gudang'))
+          }
           records={records}
           totalSuratJalan={suratJalanHistory.length}
           isCloudConnected={isCloudConnected}
           isDarkMode={isDarkMode}
           onToggleDarkMode={() => setIsDarkMode(!isDarkMode)}
           onSecretBrandTap={handleSecretRecoveryTap}
+          isPortalAuthenticated={Boolean(portalAuthUser)}
+          authenticatedUsername={portalAuthUser}
+          onOpenChangePassword={() => setIsChangePasswordOpen(true)}
+          onLogoutPortal={handleLogoutPortal}
         />
-        {sharedMasterModal}
+        {portalAuthUser ? sharedMasterModal : null}
         {sharedSecurityModals}
       </>
     );
@@ -3842,18 +3952,38 @@ export default function App() {
               )}
             </div>
 
-            <button
-              type="button"
-              onClick={() => setIsDarkMode(!isDarkMode)}
-              className="p-1.5 rounded-lg border border-slate-200 dark:border-slate-800 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors cursor-pointer"
-              title="Ganti Mode Gelap / Terang"
-            >
-              {isDarkMode ? (
-                <Sun className="w-3.5 h-3.5 text-amber-400" />
-              ) : (
-                <Moon className="w-3.5 h-3.5 text-slate-600" />
-              )}
-            </button>
+            <div className="flex items-center gap-1 shrink-0">
+              <button
+                type="button"
+                onClick={() => setIsChangePasswordOpen(true)}
+                className="p-1.5 rounded-lg border border-slate-200 dark:border-slate-800 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors cursor-pointer"
+                title={`Ubah Password Akses (${portalAuthUser})`}
+              >
+                <KeyRound className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
+              </button>
+
+              <button
+                type="button"
+                onClick={handleLogoutPortal}
+                className="p-1.5 rounded-lg border border-rose-200 dark:border-rose-900/70 bg-rose-50/70 dark:bg-rose-950/30 hover:bg-rose-100 dark:hover:bg-rose-950/70 transition-colors cursor-pointer"
+                title={`Keluar / Kunci Akses (${portalAuthUser})`}
+              >
+                <LogOut className="w-3.5 h-3.5 text-rose-600 dark:text-rose-400" />
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setIsDarkMode(!isDarkMode)}
+                className="p-1.5 rounded-lg border border-slate-200 dark:border-slate-800 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors cursor-pointer"
+                title="Ganti Mode Gelap / Terang"
+              >
+                {isDarkMode ? (
+                  <Sun className="w-3.5 h-3.5 text-amber-400" />
+                ) : (
+                  <Moon className="w-3.5 h-3.5 text-slate-600" />
+                )}
+              </button>
+            </div>
           </div>
         </div>
       </aside>

@@ -7,7 +7,8 @@ import {
   DEFAULT_MASTER_ROUTES,
   DEFAULT_MASTER_WAREHOUSES,
   resolveBinWarehouseDisplayLabel,
-  matchesBinCode
+  matchesBinCode,
+  normalizeBinCode
 } from '../types/warehouse';
 import { QrCodeRenderer } from './QrCodeRenderer';
 import { downloadBinManifestPdf, openBinManifestPdfInNewTab } from '../utils/pdfGenerator';
@@ -455,25 +456,28 @@ export const PrintBinManifestModal: React.FC<PrintBinManifestModalProps> = ({
           </div>
 
           {/* Sheet Document - Designed for clean ink-friendly printing (Portrait 1/2 A4) */}
-          <div className="bg-white text-slate-900 border-2 border-slate-900 rounded-xl p-5 sm:p-6 shadow-md print:border-none print:shadow-none print:p-0 print:rounded-none">
+          <div className="bg-white text-black border-2 border-slate-900 rounded-xl p-5 sm:p-6 shadow-md print:border-none print:shadow-none print:p-0 print:rounded-none">
             
             {/* Top Row: Clean White Header Banner with crisp border - NO BLACK BLOCKING */}
             <div className="bg-white border-2 border-slate-900 rounded-xl p-4 sm:p-6 mb-3 flex items-start justify-between gap-4">
-              {/* Left Column: LOKASI BIN & DIRECT NAMA BARANG in Extra Large Bold Black */}
+              {/* Left Column: LOKASI BIN (code in blue) & DIRECT NAMA BARANG (in blue) */}
               <div className="flex-1 pr-2">
-                <div className="text-4xl sm:text-5xl lg:text-6xl font-black font-mono tracking-tight text-slate-950 leading-none">
-                  LOKASI BIN: {binCode.toUpperCase()}
+                <div className="text-4xl sm:text-5xl lg:text-6xl font-black font-mono tracking-tight text-black leading-none">
+                  LOKASI BIN:{' '}
+                  <span className="text-blue-700">
+                    {(normalizeBinCode(binCode) || binCode).toUpperCase()}
+                  </span>
                 </div>
 
-                {/* Direct Nama Barang: extra large bold black text, no "Barang:" prefix */}
-                <div className="text-2xl sm:text-3xl lg:text-4xl font-black tracking-normal text-slate-900 mt-3 uppercase leading-tight">
+                {/* Direct Nama Barang: extra large bold blue text, no "Barang:" prefix */}
+                <div className="text-2xl sm:text-3xl lg:text-4xl font-black tracking-normal text-blue-700 mt-3 uppercase leading-tight">
                   {dominantItemName}
                 </div>
               </div>
 
               {/* Right Column: Dynamic Warehouse badge & Centered QR Code */}
               <div className="shrink-0 flex flex-col items-center gap-2.5">
-                <div className="text-sm sm:text-base font-black uppercase tracking-wider bg-white border-2 border-slate-900 text-slate-950 px-4 py-1.5 rounded-lg shadow-xs text-center w-full">
+                <div className="text-sm sm:text-base font-black uppercase tracking-wider bg-white border-2 border-slate-900 text-black px-4 py-1.5 rounded-lg shadow-xs text-center w-full">
                   {resolvedWarehouseLabel}
                 </div>
 
@@ -491,26 +495,26 @@ export const PrintBinManifestModal: React.FC<PrintBinManifestModalProps> = ({
             {/* Metrics Bar (Enlarged white background with crisp border) */}
             <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 bg-white border border-slate-400 p-3 rounded-lg mb-3 font-mono">
               <div>
-                <span className="text-xs text-slate-500 block uppercase font-sans font-bold">Pallet Sisa di Bin</span>
-                <strong className="text-base sm:text-lg font-black text-slate-950">
+                <span className="text-xs text-black block uppercase font-sans font-bold">Pallet Sisa di Bin</span>
+                <strong className="text-base sm:text-lg font-black text-black">
                   {uniqueActivePallets} Pallet
                 </strong>
               </div>
               <div>
-                <span className="text-xs text-slate-500 block uppercase font-sans font-bold">Total Muatan Sisa</span>
-                <strong className="text-base sm:text-lg font-black text-slate-950">
+                <span className="text-xs text-black block uppercase font-sans font-bold">Total Muatan Sisa</span>
+                <strong className="text-base sm:text-lg font-black text-blue-700">
                   {totalActiveQty.toLocaleString('id-ID')} Box
                 </strong>
               </div>
               <div>
-                <span className="text-xs text-slate-500 block uppercase font-sans font-bold">Baris Item Aktif</span>
-                <strong className="text-base sm:text-lg font-black text-slate-950">
+                <span className="text-xs text-black block uppercase font-sans font-bold">Baris Item Aktif</span>
+                <strong className="text-base sm:text-lg font-black text-black">
                   {sortedActiveRecords.length} Baris
                 </strong>
               </div>
               <div>
-                <span className="text-xs text-slate-500 block uppercase font-sans font-bold">Waktu Update</span>
-                <span className="text-xs sm:text-sm font-bold text-slate-800">
+                <span className="text-xs text-black block uppercase font-sans font-bold">Waktu Update</span>
+                <span className="text-xs sm:text-sm font-bold text-black">
                   {new Date().toLocaleString('id-ID')}
                 </span>
               </div>
@@ -701,30 +705,30 @@ export const PrintBinManifestModal: React.FC<PrintBinManifestModalProps> = ({
                             </td>
                           )}
 
-                          <td className="py-3 px-2.5 text-center font-bold text-slate-500 border-r border-slate-200">
+                          <td className="py-3 px-2.5 text-center font-bold text-black border-r border-slate-200">
                             {idx + 1}
                           </td>
 
-                          <td className="py-3 px-3 font-black text-slate-900 border-r border-slate-200">
-                            <span className="bg-amber-100 text-amber-900 px-2.5 py-1 rounded border border-amber-300 font-black text-xs sm:text-sm">
+                          <td className="py-3 px-3 font-black text-black border-r border-slate-200">
+                            <span className="bg-white text-black px-2.5 py-1 rounded border border-slate-900 font-black text-xs sm:text-sm">
                               {r.nomorPallet || '-'}
                             </span>
                           </td>
 
-                          <td className="py-3 px-3.5 font-bold text-blue-700 whitespace-nowrap border-r border-slate-200">
+                          <td className="py-3 px-3.5 font-bold text-black whitespace-nowrap border-r border-slate-200">
                             {r.kodeItem || '-'}
                           </td>
 
-                          <td className="py-3 px-4 font-sans font-bold text-slate-900 border-r border-slate-200">
+                          <td className="py-3 px-4 font-sans font-bold text-black border-r border-slate-200">
                             {r.namaBarang}
                           </td>
 
-                          <td className="py-3 px-3 text-right font-black text-slate-900 border-r border-slate-200">
+                          <td className="py-3 px-3 text-right font-black text-black border-r border-slate-200">
                             {r.qtyPallet}{' '}
-                            <span className="font-normal text-slate-600 font-sans text-xs">{r.unit}</span>
+                            <span className="font-normal text-black font-sans text-xs">{r.unit}</span>
                           </td>
 
-                          <td className="py-3 px-3 font-bold text-blue-700 border-r border-slate-200">
+                          <td className="py-3 px-3 font-bold text-black border-r border-slate-200">
                             {(() => {
                               const batches = getPalletBatches(r);
                               if (batches.length > 1) {
@@ -740,7 +744,7 @@ export const PrintBinManifestModal: React.FC<PrintBinManifestModalProps> = ({
                             })()}
                           </td>
 
-                          <td className="py-3 px-4 text-center font-bold text-slate-900">
+                          <td className="py-3 px-4 text-center font-bold text-black">
                             {(() => {
                               const batches = getPalletBatches(r);
                               if (batches.length > 1) {
@@ -808,24 +812,24 @@ export const PrintBinManifestModal: React.FC<PrintBinManifestModalProps> = ({
                     <tbody className="divide-y divide-slate-200 font-mono">
                       {pickedRecords.map((r, idx) => (
                         <tr key={r.id} className="bg-slate-50/50 hover:bg-slate-100/80 transition-colors">
-                          <td className="py-2.5 px-2.5 text-center text-slate-500 font-bold border-r border-slate-200">
+                          <td className="py-2.5 px-2.5 text-center text-black font-bold border-r border-slate-200">
                             {idx + 1}
                           </td>
-                          <td className="py-2.5 px-3 font-bold text-slate-900 border-r border-slate-200">
-                            <span className="bg-slate-200 text-slate-800 px-2 py-0.5 rounded border border-slate-300">
+                          <td className="py-2.5 px-3 font-bold text-black border-r border-slate-200">
+                            <span className="bg-white text-black px-2 py-0.5 rounded border border-slate-900">
                               {r.nomorPallet || '-'}
                             </span>
                           </td>
                           <td className="py-2.5 px-3 border-r border-slate-200">
-                            <span className="font-bold text-blue-700 block">{r.kodeItem || '-'}</span>
-                            <span className="font-sans font-medium text-slate-700 text-[11px]">
+                            <span className="font-bold text-black block">{r.kodeItem || '-'}</span>
+                            <span className="font-sans font-medium text-black text-[11px]">
                               {r.namaBarang}
                             </span>
                           </td>
-                          <td className="py-2.5 px-3 text-right font-bold text-slate-900 border-r border-slate-200">
-                            {r.qtyPallet} <span className="font-sans font-normal text-slate-500">{r.unit}</span>
+                          <td className="py-2.5 px-3 text-right font-bold text-black border-r border-slate-200">
+                            {r.qtyPallet} <span className="font-sans font-normal text-black">{r.unit}</span>
                           </td>
-                          <td className="py-2.5 px-3 text-slate-700 border-r border-slate-200">
+                          <td className="py-2.5 px-3 text-black border-r border-slate-200">
                             {(() => {
                               const batches = getPalletBatches(r);
                               if (batches.length > 1) {
@@ -833,8 +837,8 @@ export const PrintBinManifestModal: React.FC<PrintBinManifestModalProps> = ({
                                   <div className="space-y-0.5">
                                     {batches.map((b, bIdx) => (
                                       <div key={bIdx}>
-                                        <strong className="text-blue-700">{b.noBatch || '-'}</strong>{' '}
-                                        <span className="text-[10px] text-slate-500">
+                                        <strong className="text-black">{b.noBatch || '-'}</strong>{' '}
+                                        <span className="text-[10px] text-black">
                                           ({b.boxAwal || '-'}-{b.boxAkhir || '-'})
                                         </span>
                                       </div>
@@ -845,9 +849,9 @@ export const PrintBinManifestModal: React.FC<PrintBinManifestModalProps> = ({
                               return (
                                 <>
                                   <div>
-                                    Batch: <strong className="text-blue-700">{r.noBatch || '-'}</strong>
+                                    Batch: <strong className="text-black">{r.noBatch || '-'}</strong>
                                   </div>
-                                  <div className="text-[10px] text-slate-500">
+                                  <div className="text-[10px] text-black">
                                     Box: {r.boxAwal || r.batchAwal || '-'} -{' '}
                                     {r.boxAkhir || r.batchAkhir || '-'}
                                   </div>
@@ -856,17 +860,17 @@ export const PrintBinManifestModal: React.FC<PrintBinManifestModalProps> = ({
                             })()}
                           </td>
                           <td className="py-2.5 px-3 border-r border-slate-200 font-sans">
-                            <span className="inline-flex items-center gap-1 font-bold px-2 py-0.5 rounded bg-emerald-100 text-emerald-900 border border-emerald-300 text-xs">
-                              <MapPin className="w-3 h-3 text-emerald-700" />
+                            <span className="inline-flex items-center gap-1 font-bold px-2 py-0.5 rounded bg-white text-black border border-slate-900 text-xs">
+                              <MapPin className="w-3 h-3 text-black" />
                               {r.tujuanPengambilan || 'Tujuan Gudang'}
                             </span>
                           </td>
-                          <td className="py-2.5 px-3 text-slate-700 font-sans text-xs">
-                            <div className="font-bold text-slate-900">
+                          <td className="py-2.5 px-3 text-black font-sans text-xs">
+                            <div className="font-bold text-black">
                               {formatPickedTime(r.tanggalPengambilan)}
                             </div>
                             {r.petugasPengambilan && (
-                              <div className="text-[10px] text-slate-500">
+                              <div className="text-[10px] text-black">
                                 Oleh: {r.petugasPengambilan}
                               </div>
                             )}
