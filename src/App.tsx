@@ -2591,9 +2591,9 @@ export default function App() {
     const target = poRequestsRef.current.find((p) => p.id === id);
     await requestDeleteWithPassword(
       {
-        title: 'Konfirmasi Hapus Permintaan PO',
-        description: `Hapus permintaan PO${target ? ` ${target.noPo} (${target.namaBarang})` : ''}?`,
-        confirmLabel: 'Hapus PO'
+        title: 'Konfirmasi Hapus Permintaan Order',
+        description: `Hapus permintaan Order${target ? ` ${target.noPo} (${target.namaBarang})` : ''}?`,
+        confirmLabel: 'Hapus Order'
       },
       async () => {
         const { normalized: next } = normalizePoNumbersPerSiteAndYear(
@@ -4133,7 +4133,13 @@ export default function App() {
         </header>
 
         {/* Main Workspace Body */}
-        <main className="flex-1 p-4 sm:p-6 lg:p-8 max-w-7xl mx-auto w-full">
+        <main
+          className={
+            activeTab === 'surat_jalan'
+              ? 'flex-1 px-3 py-4 sm:px-4 sm:py-5 lg:px-5 w-full max-w-none'
+              : 'flex-1 p-4 sm:p-6 lg:p-8 max-w-7xl mx-auto w-full'
+          }
+        >
           {records.length > 0 &&
             !lastSyncResult &&
             !(syncMode === 'apps_script' && autoSyncEnabled && isValidAppsScriptUrl(appsScriptUrl) && cloudBridgeLastSyncedAt) &&

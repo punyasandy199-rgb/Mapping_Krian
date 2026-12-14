@@ -427,7 +427,7 @@ export const LocationPortalView: React.FC<LocationPortalViewProps> = ({
                 >
                   <ClipboardList className="w-5 h-5 text-emerald-600 dark:text-emerald-400 shrink-0" />
                   <h2 className="text-lg sm:text-xl font-extrabold tracking-tight text-slate-950 dark:text-white text-center">
-                    Monitoring Permintaan PO Produk Instant Coffee SJA 3
+                    Monitoring Permintaan Order Produk Instant Coffee SJA 3
                   </h2>
                   <ArrowRight className="w-5 h-5 text-emerald-600 dark:text-emerald-400 group-hover:translate-x-1 transition-transform shrink-0" />
                 </button>

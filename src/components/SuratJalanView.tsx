@@ -48,9 +48,11 @@ import {
   FileSpreadsheet,
   Lock,
   QrCode,
-  ArrowRightLeft
+  ArrowRightLeft,
+  BarChart3
 } from 'lucide-react';
 import { SuratJalanPrintModal, SuratJalanPrintModel } from './SuratJalanPrintModal';
+import { SuratJalanDashboard } from './SuratJalanDashboard';
 import { getPalletBatches } from '../utils/batchCalculator';
 
 export interface SuratJalanSheetsSyncStatus {
@@ -210,6 +212,7 @@ function incrementSuratJalanNo(baseNo: string, offset: number): string {
 interface SuratJalanArmadaEntry {
   noSuratJalan: string;
   noPolisi: string;
+  allowEmptyNopol?: boolean;
   namaDriver: string;
   noHpDriver: string;
   note: string;
@@ -288,8 +291,8 @@ export const SuratJalanView: React.FC<SuratJalanViewProps> = ({
   onOpenReceiveAllocation,
   sheetsSyncStatus
 }) => {
-  // Sub-tabs: Buat Baru vs Riwayat Surat Jalan
-  const [activeSubTab, setActiveSubTab] = useState<'create' | 'history'>('create');
+  // Sub-tabs: Dashboard, Buat Baru, & Riwayat Surat Jalan
+  const [activeSubTab, setActiveSubTab] = useState<'dashboard' | 'create' | 'history'>('create');
 
   // Today's date
   const todayIso = new Date().toISOString().split('T')[0];
@@ -325,6 +328,7 @@ export const SuratJalanView: React.FC<SuratJalanViewProps> = ({
     {
       noSuratJalan: initialSjNo,
       noPolisi: '',
+      allowEmptyNopol: false,
       namaDriver: '',
       noHpDriver: '',
       note: ''
@@ -338,6 +342,7 @@ export const SuratJalanView: React.FC<SuratJalanViewProps> = ({
     Record<number, { normalizedNopol: string; driver: string; hp: string }>
   >({});
   const [openEditNopolDropdown, setOpenEditNopolDropdown] = useState<boolean>(false);
+  const [editAllowEmptyNopol, setEditAllowEmptyNopol] = useState<boolean>(false);
 
   // Blacklist confirmation dialog state when using a blacklisted Nopol/Driver/Vendor
   const [blacklistConfirmModal, setBlacklistConfirmModal] = useState<{
@@ -1010,6 +1015,7 @@ export const SuratJalanView: React.FC<SuratJalanViewProps> = ({
           next.push({
             noSuratJalan: incrementSuratJalanNo(baseSj, i),
             noPolisi: '',
+            allowEmptyNopol: false,
             namaDriver: '',
             noHpDriver: '',
             note: ''
@@ -1046,6 +1052,24 @@ export const SuratJalanView: React.FC<SuratJalanViewProps> = ({
     }
   };
 
+  const handleToggleAllowEmptyNopol = (idx: number, checked: boolean) => {
+    setFormError(null);
+    if (checked) {
+      setOpenNopolDropdownIdx((cur) => (cur === idx ? null : cur));
+    }
+    setArmadaEntries((prev) =>
+      prev.map((entry, i) =>
+        i === idx
+          ? {
+              ...entry,
+              allowEmptyNopol: checked,
+              ...(checked ? { noPolisi: '' } : {})
+            }
+          : entry
+      )
+    );
+  };
+
   // Auto-fill namaDriver & noHpDriver ketika Nopol cocok dengan history kendaraan
   const handleNopolInputChange = (idx: number, rawVal: string) => {
     setFormError(null);
@@ -1057,7 +1081,11 @@ export const SuratJalanView: React.FC<SuratJalanViewProps> = ({
     setArmadaEntries((prev) =>
       prev.map((entry, i) => {
         if (i !== idx) return entry;
-        const nextEntry: SuratJalanArmadaEntry = { ...entry, noPolisi: formattedNopol };
+        const nextEntry: SuratJalanArmadaEntry = {
+          ...entry,
+          noPolisi: formattedNopol,
+          allowEmptyNopol: false
+        };
 
         if (matchedHistory) {
           const isDriverEmpty = !entry.namaDriver.trim();
@@ -1112,6 +1140,7 @@ export const SuratJalanView: React.FC<SuratJalanViewProps> = ({
           ? {
               ...entry,
               noPolisi: formattedNopol,
+              allowEmptyNopol: false,
               namaDriver: chosenDriver,
               noHpDriver: chosenHp
             }
@@ -1541,7 +1570,9 @@ export const SuratJalanView: React.FC<SuratJalanViewProps> = ({
             ? noSuratJalan.trim() || slot.noSuratJalan.trim() || baseNo
             : slot.noSuratJalan.trim() || incrementSuratJalanNo(baseNo, i)
         ).toUpperCase();
-        const formattedNopol = formatNopolPlate(slot.noPolisi) || slot.noPolisi.trim().toUpperCase();
+        const formattedNopol = slot.allowEmptyNopol
+          ? ''
+          : formatNopolPlate(slot.noPolisi) || slot.noPolisi.trim().toUpperCase();
 
         const resolvedVendorName = (
           customVendorNama ||
@@ -1625,6 +1656,7 @@ export const SuratJalanView: React.FC<SuratJalanViewProps> = ({
         {
           noSuratJalan: nextBaseNo,
           noPolisi: '',
+          allowEmptyNopol: false,
           namaDriver: '',
           noHpDriver: '',
           note: ''
@@ -1671,7 +1703,7 @@ export const SuratJalanView: React.FC<SuratJalanViewProps> = ({
     }
 
     const activeSlots = armadaEntries.slice(0, jumlahSuratJalan);
-    const missingNopolIdx = activeSlots.findIndex((s) => !s.noPolisi.trim());
+    const missingNopolIdx = activeSlots.findIndex((s) => !s.allowEmptyNopol && !s.noPolisi.trim());
     if (missingNopolIdx !== -1) {
       setFormError(
         jumlahSuratJalan > 1
@@ -1737,10 +1769,12 @@ export const SuratJalanView: React.FC<SuratJalanViewProps> = ({
       namaBarang: (item.namaBarang || '').toUpperCase(),
       detailBarang: (item.detailBarang || '').toUpperCase()
     }));
+    const isEmptyNopol = !sj.noPolisi || !sj.noPolisi.trim() || sj.noPolisi.trim() === '-';
+    setEditAllowEmptyNopol(isEmptyNopol);
     setEditingRecord({
       ...sj,
       noSuratJalan: (sj.noSuratJalan || '').toUpperCase(),
-      noPolisi: formatNopolPlate(sj.noPolisi) || (sj.noPolisi || '').toUpperCase(),
+      noPolisi: isEmptyNopol ? '' : formatNopolPlate(sj.noPolisi) || (sj.noPolisi || '').toUpperCase(),
       noSpp: (sj.noSpp || '').toUpperCase(),
       noPo: (sj.noPo || '').toUpperCase(),
       noKontainer: (sj.noKontainer || '').toUpperCase(),
@@ -1999,8 +2033,9 @@ export const SuratJalanView: React.FC<SuratJalanViewProps> = ({
       const grandTotalBox = cleanedItems.reduce((sum, it) => sum + it.qtyBox, 0);
       const grandTotalKg = Math.round(cleanedItems.reduce((sum, it) => sum + it.totalKg, 0) * 100) / 100;
       const formattedSjNo = editingRecord.noSuratJalan.trim().toUpperCase();
-      const formattedNopol =
-        formatNopolPlate(editingRecord.noPolisi) || editingRecord.noPolisi.trim().toUpperCase();
+      const formattedNopol = editAllowEmptyNopol
+        ? ''
+        : formatNopolPlate(editingRecord.noPolisi) || editingRecord.noPolisi.trim().toUpperCase();
 
       const editVendorName = editingRecord.namaVendorArmada.trim().toUpperCase() || 'VENDOR ARMADA';
       const editDriverName = editingRecord.namaDriver.trim().toUpperCase();
@@ -2064,7 +2099,7 @@ export const SuratJalanView: React.FC<SuratJalanViewProps> = ({
       setEditError('Nomor Surat Jalan wajib diisi.');
       return;
     }
-    if (!editingRecord.noPolisi.trim()) {
+    if (!editAllowEmptyNopol && !editingRecord.noPolisi.trim()) {
       setEditError('Nomor Polisi kendaraan wajib diisi.');
       return;
     }
@@ -2207,6 +2242,7 @@ export const SuratJalanView: React.FC<SuratJalanViewProps> = ({
         sppVal.toLowerCase().includes(q) ||
         poVal.toLowerCase().includes(q) ||
         (sj.noPolisi || '').toLowerCase().includes(q) ||
+        (sj.ruteDariNama || '').toLowerCase().includes(q) ||
         (sj.ruteTujuanKode || '').toLowerCase().includes(q) ||
         (sj.ruteTujuanNama || '').toLowerCase().includes(q) ||
         (sj.namaVendorArmada || '').toLowerCase().includes(q) ||
@@ -2304,11 +2340,24 @@ export const SuratJalanView: React.FC<SuratJalanViewProps> = ({
           <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
+              onClick={() => setActiveSubTab('dashboard')}
+              className={`flex items-center gap-2 px-3.5 py-2 text-xs font-semibold rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                activeSubTab === 'dashboard'
+                  ? 'bg-blue-600 text-white shadow-xs'
+                  : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700'
+              }`}
+            >
+              <BarChart3 className="w-4 h-4" />
+              <span>Dashboard</span>
+            </button>
+
+            <button
+              type="button"
               onClick={() => setActiveSubTab('create')}
-              className={`flex items-center gap-2 px-3.5 py-2 text-xs font-semibold rounded-lg transition-colors cursor-pointer ${
+              className={`flex items-center gap-2 px-3.5 py-2 text-xs font-semibold rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                 activeSubTab === 'create'
                   ? 'bg-blue-600 text-white shadow-xs'
-                  : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-200'
+                  : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700'
               }`}
             >
               <Truck className="w-4 h-4" />
@@ -2318,10 +2367,10 @@ export const SuratJalanView: React.FC<SuratJalanViewProps> = ({
             <button
               type="button"
               onClick={() => setActiveSubTab('history')}
-              className={`flex items-center gap-2 px-3.5 py-2 text-xs font-semibold rounded-lg transition-colors cursor-pointer ${
+              className={`flex items-center gap-2 px-3.5 py-2 text-xs font-semibold rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                 activeSubTab === 'history'
                   ? 'bg-blue-600 text-white shadow-xs'
-                  : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-200'
+                  : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700'
               }`}
             >
               <Clock className="w-4 h-4" />
@@ -2439,6 +2488,23 @@ export const SuratJalanView: React.FC<SuratJalanViewProps> = ({
           </div>
         )}
       </div>
+
+      {/* SUB-TAB 0: DASHBOARD SURAT JALAN */}
+      {activeSubTab === 'dashboard' && (
+        <SuratJalanDashboard
+          suratJalanHistory={suratJalanHistory}
+          records={records}
+          masterItems={masterItems}
+          masterRoutes={masterRoutes}
+          onPreviewSuratJalan={(sj) => {
+            setPreviewRecord(sj);
+            setPreviewRecords([sj]);
+            setIsPrintModalOpen(true);
+          }}
+          onEditSuratJalan={(sj) => handleOpenEditModal(sj)}
+          onCreateSuratJalan={() => setActiveSubTab('create')}
+        />
+      )}
 
       {/* SUB-TAB 1: BUAT SURAT JALAN */}
       {activeSubTab === 'create' && (
@@ -2939,46 +3005,64 @@ export const SuratJalanView: React.FC<SuratJalanViewProps> = ({
                         <div className="grid grid-cols-1 md:grid-cols-12 gap-3">
                           <div className="md:col-span-3 relative">
                             <label className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1 flex items-center justify-between gap-1">
-                              <span>Nopol Kendaraan {jumlahSuratJalan > 1 ? `#${idx + 1}` : ''} *</span>
+                              <span>
+                                Nopol Kendaraan {jumlahSuratJalan > 1 ? `#${idx + 1}` : ''}
+                                {!entry.allowEmptyNopol ? ' *' : ''}
+                              </span>
                               {vehicleHistoryList.length > 0 && (
                                 <span className="text-[10px] font-normal text-blue-600 dark:text-blue-400">
                                   {vehicleHistoryList.length} history
                                 </span>
                               )}
                             </label>
-                            <div className="relative">
+                            <div className="flex items-center gap-2">
+                              <div className="relative flex-1">
+                                <input
+                                  type="text"
+                                  required={!entry.allowEmptyNopol}
+                                  disabled={Boolean(entry.allowEmptyNopol)}
+                                  value={entry.noPolisi}
+                                  onFocus={() => {
+                                    if (!entry.allowEmptyNopol) setOpenNopolDropdownIdx(idx);
+                                  }}
+                                  onBlur={() => {
+                                    setTimeout(() => {
+                                      setOpenNopolDropdownIdx((cur) => (cur === idx ? null : cur));
+                                    }, 180);
+                                  }}
+                                  onChange={(e) => {
+                                    handleNopolInputChange(idx, e.target.value);
+                                    setOpenNopolDropdownIdx(idx);
+                                  }}
+                                  placeholder="Contoh: AB 8996 OE"
+                                  className={`w-full font-bold uppercase tracking-wider bg-slate-50 dark:bg-slate-800 border rounded-lg pl-3 pr-8 py-2 text-slate-900 dark:text-slate-100 disabled:opacity-50 disabled:cursor-not-allowed ${
+                                    blNopol
+                                      ? 'border-rose-500 ring-2 ring-rose-500/20 text-rose-700 dark:text-rose-300'
+                                      : 'border-slate-300 dark:border-slate-700'
+                                  }`}
+                                />
+                                <button
+                                  type="button"
+                                  disabled={Boolean(entry.allowEmptyNopol)}
+                                  onMouseDown={(e) => {
+                                    e.preventDefault();
+                                    if (!entry.allowEmptyNopol) {
+                                      setOpenNopolDropdownIdx(isDropdownOpen ? null : idx);
+                                    }
+                                  }}
+                                  className="absolute right-2 top-1/2 -translate-y-1/2 p-1 text-slate-400 hover:text-blue-600 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+                                  title="Lihat daftar Nopol dari riwayat"
+                                >
+                                  <ChevronDown className={`w-4 h-4 transition-transform ${isDropdownOpen ? 'rotate-180' : ''}`} />
+                                </button>
+                              </div>
                               <input
-                                type="text"
-                                required
-                                value={entry.noPolisi}
-                                onFocus={() => setOpenNopolDropdownIdx(idx)}
-                                onBlur={() => {
-                                  setTimeout(() => {
-                                    setOpenNopolDropdownIdx((cur) => (cur === idx ? null : cur));
-                                  }, 180);
-                                }}
-                                onChange={(e) => {
-                                  handleNopolInputChange(idx, e.target.value);
-                                  setOpenNopolDropdownIdx(idx);
-                                }}
-                                placeholder="Contoh: AB 8996 OE"
-                                className={`w-full font-bold uppercase tracking-wider bg-slate-50 dark:bg-slate-800 border rounded-lg pl-3 pr-8 py-2 text-slate-900 dark:text-slate-100 ${
-                                  blNopol
-                                    ? 'border-rose-500 ring-2 ring-rose-500/20 text-rose-700 dark:text-rose-300'
-                                    : 'border-slate-300 dark:border-slate-700'
-                                }`}
+                                type="checkbox"
+                                checked={Boolean(entry.allowEmptyNopol)}
+                                onChange={(e) => handleToggleAllowEmptyNopol(idx, e.target.checked)}
+                                aria-label="Kosongkan nopol sementara"
+                                className="w-4 h-4 shrink-0 rounded border-slate-300 dark:border-slate-600 accent-rose-600 cursor-pointer"
                               />
-                              <button
-                                type="button"
-                                onMouseDown={(e) => {
-                                  e.preventDefault();
-                                  setOpenNopolDropdownIdx(isDropdownOpen ? null : idx);
-                                }}
-                                className="absolute right-2 top-1/2 -translate-y-1/2 p-1 text-slate-400 hover:text-blue-600 cursor-pointer"
-                                title="Lihat daftar Nopol dari riwayat"
-                              >
-                                <ChevronDown className={`w-4 h-4 transition-transform ${isDropdownOpen ? 'rotate-180' : ''}`} />
-                              </button>
                             </div>
 
                             {isDropdownOpen && vehicleHistoryList.length > 0 && (
@@ -3944,9 +4028,11 @@ export const SuratJalanView: React.FC<SuratJalanViewProps> = ({
                               <span className="px-2 py-0.5 rounded bg-blue-100 dark:bg-blue-950 text-blue-700 dark:text-blue-300 font-bold text-[11px]">
                                 SJ #{idx + 1}
                               </span>
-                              <span className="font-bold text-slate-900 dark:text-white">
-                                {entry?.noPolisi || '(Nopol belum diisi)'}
-                              </span>
+                              {entry?.noPolisi?.trim() && (
+                                <span className="font-bold text-slate-900 dark:text-white">
+                                  {entry.noPolisi}
+                                </span>
+                              )}
                               <span className="font-mono text-[11px] text-slate-500">
                                 {entry?.noSuratJalan}
                               </span>
@@ -4038,7 +4124,7 @@ export const SuratJalanView: React.FC<SuratJalanViewProps> = ({
 
       {/* SUB-TAB 2: RIWAYAT SURAT JALAN */}
       {activeSubTab === 'history' && (
-        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 shadow-xs space-y-4">
+        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-3.5 sm:p-4 shadow-xs space-y-3.5">
           <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 pb-3 border-b border-slate-200 dark:border-slate-800">
             <div>
               <h3 className="text-sm font-bold text-slate-900 dark:text-white">
@@ -4261,17 +4347,18 @@ export const SuratJalanView: React.FC<SuratJalanViewProps> = ({
             </div>
           ) : (
             <div className="overflow-x-auto border border-slate-200 dark:border-slate-800 rounded-xl">
-              <table className="w-full text-left text-xs border-collapse">
+              <table className="w-full text-left text-[11px] border-collapse">
                 <thead className="bg-slate-50 dark:bg-slate-800 sticky top-0 border-b border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300 font-semibold">
                   <tr>
-                    <th className="py-2.5 px-3">No. Surat Jalan</th>
-                    <th className="py-2.5 px-3 min-w-[210px]">No. SPP &amp; No. PO</th>
-                    <th className="py-2.5 px-3">Tanggal</th>
-                    <th className="py-2.5 px-3">Rute Tujuan</th>
-                    <th className="py-2.5 px-3">Nopol Kendaraan</th>
-                    <th className="py-2.5 px-3">Vendor / Driver</th>
-                    <th className="py-2.5 px-3 text-right">Total Box &amp; Berat</th>
-                    <th className="py-2.5 px-3 text-center w-28">Aksi</th>
+                    <th className="py-2 px-2 whitespace-nowrap">No. Surat Jalan</th>
+                    <th className="py-2 px-2 whitespace-nowrap">No. SPP &amp; PO</th>
+                    <th className="py-2 px-2 whitespace-nowrap">Tanggal</th>
+                    <th className="py-2 px-2 whitespace-nowrap">Rute (Asal → Tujuan)</th>
+                    <th className="py-2 px-2">Nama Item</th>
+                    <th className="py-2 px-2 whitespace-nowrap">Nopol</th>
+                    <th className="py-2 px-2">Vendor / Driver</th>
+                    <th className="py-2 px-2 text-right whitespace-nowrap">Qty &amp; Berat</th>
+                    <th className="py-2 px-2 text-center whitespace-nowrap">Aksi</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
@@ -4279,17 +4366,102 @@ export const SuratJalanView: React.FC<SuratJalanViewProps> = ({
                     const isInlineEditing = inlineDocEditId === sj.id;
                     const displaySpp = sj.noSpp && sj.noSpp.trim() !== '-' ? sj.noSpp.trim() : '';
                     const displayPo = sj.noPo && sj.noPo.trim() !== '-' ? sj.noPo.trim() : '';
+                    const isNopolOutstanding =
+                      !sj.noPolisi || !sj.noPolisi.trim() || sj.noPolisi.trim() === '-';
+
+                    const matchedOriginRoute = masterRoutes.find(
+                      (r) =>
+                        r.id === sj.ruteDariId ||
+                        (r.namaLokasi &&
+                          r.namaLokasi.trim().toUpperCase() ===
+                            (sj.ruteDariNama || '').trim().toUpperCase())
+                    );
+                    const rawOrigin = (sj.ruteDariNama || '').trim();
+                    const originUpper = rawOrigin.toUpperCase();
+                    const originShort =
+                      matchedOriginRoute?.kodeLokasi ||
+                      (originUpper.includes('SUKODONO') || originUpper.includes('SJA 3')
+                        ? 'SJA Sukodono'
+                        : originUpper.includes('MERGONOTO')
+                          ? 'Gd Mergonoto Land'
+                          : originUpper.includes('137')
+                            ? 'Gd 137'
+                            : originUpper.includes('KRIAN')
+                              ? 'Gd Krian'
+                              : originUpper.includes('SEMARANG')
+                                ? 'SJA Semarang'
+                                : originUpper.includes('SEPANJANG')
+                                  ? 'SJA Sepanjang'
+                                  : originUpper.includes('KARAWANG')
+                                    ? 'SJA Karawang'
+                                    : rawOrigin.replace(
+                                        /^PT\.?\s*SANTOS\s+JAYA\s+ABADI\s*(GUDANG\s+KONVERSI\s*\d*\s*)?[-–—]?\s*/i,
+                                        ''
+                                      ) || '-');
+                    const destShort = sj.ruteTujuanKode || sj.ruteTujuanNama || '-';
+
+                    let totalBoxSj = 0;
+                    let totalSakSj = 0;
+                    const sjItemDisplayLines = (sj.itemsSummary || []).map((line) => {
+                      const codeKey = (line.kodeItem || '').trim().toUpperCase();
+                      const nameKey = (line.namaBarang || '').trim().toUpperCase();
+                      const linkedPallet = (sj.palletIds || [])
+                        .map((pid) => records.find((rec) => rec.id === pid))
+                        .find(
+                          (rec) =>
+                            rec &&
+                            ((codeKey && (rec.kodeItem || '').trim().toUpperCase() === codeKey) ||
+                              (nameKey && (rec.namaBarang || '').trim().toUpperCase() === nameKey))
+                        );
+                      const matchedMaster = masterItems.find(
+                        (m) =>
+                          (codeKey && (m.kodeItem || '').trim().toUpperCase() === codeKey) ||
+                          (nameKey && (m.namaBarang || '').trim().toUpperCase() === nameKey)
+                      );
+                      const unitStr = (linkedPallet?.unit || matchedMaster?.satuan || '')
+                        .trim()
+                        .toUpperCase();
+                      const combinedText = `${line.namaBarang || ''} ${line.detailBarang || ''}`.toUpperCase();
+                      const isSak =
+                        unitStr.includes('SAK') ||
+                        unitStr.includes('ZAK') ||
+                        /\b(SAK|ZAK)\b/.test(combinedText);
+                      const qty = Number(line.qtyBox) || 0;
+                      if (isSak) totalSakSj += qty;
+                      else totalBoxSj += qty;
+                      return {
+                        namaBarang: (line.namaBarang || '').trim() || '-',
+                        qty,
+                        unitLabel: isSak ? 'Sak' : 'Box'
+                      };
+                    });
+                    if (sjItemDisplayLines.length === 0) {
+                      totalBoxSj = Number(sj.grandTotalBox) || 0;
+                    }
+                    const qtySummaryLabel = [
+                      totalBoxSj > 0 ? `${totalBoxSj.toLocaleString('id-ID')} Box` : '',
+                      totalSakSj > 0 ? `${totalSakSj.toLocaleString('id-ID')} Sak` : ''
+                    ]
+                      .filter(Boolean)
+                      .join(' · ') || '0 Box';
 
                     return (
-                      <tr key={sj.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/40 transition-colors">
-                        <td className="py-2.5 px-3 font-mono font-bold text-blue-600 dark:text-blue-400 whitespace-nowrap">
+                      <tr
+                        key={sj.id}
+                        className={
+                          isNopolOutstanding
+                            ? 'bg-rose-100 hover:bg-rose-200/80 dark:bg-rose-950/55 dark:hover:bg-rose-950/75 transition-colors'
+                            : 'hover:bg-slate-50 dark:hover:bg-slate-800/40 transition-colors'
+                        }
+                      >
+                        <td className="py-2 px-2 font-mono font-bold text-blue-600 dark:text-blue-400 whitespace-nowrap">
                           {sj.noSuratJalan}
                         </td>
-                        <td className="py-2.5 px-3">
+                        <td className="py-2 px-2">
                           {isInlineEditing ? (
-                            <div className="space-y-1.5 min-w-[200px]">
-                              <div className="flex items-center gap-1.5">
-                                <span className="text-[10px] font-bold text-slate-500 w-9 shrink-0">
+                            <div className="space-y-1 min-w-[170px]">
+                              <div className="flex items-center gap-1">
+                                <span className="text-[10px] font-bold text-slate-500 w-7 shrink-0">
                                   SPP:
                                 </span>
                                 <input
@@ -4300,13 +4472,13 @@ export const SuratJalanView: React.FC<SuratJalanViewProps> = ({
                                     if (e.key === 'Enter') handleSaveInlineDocEdit(sj);
                                     if (e.key === 'Escape') setInlineDocEditId(null);
                                   }}
-                                  placeholder="INPUT NO. SPP..."
+                                  placeholder="NO. SPP..."
                                   autoFocus
-                                  className="flex-1 font-mono uppercase text-[11px] bg-white dark:bg-slate-900 border border-blue-400 dark:border-blue-600 rounded px-2 py-1 text-slate-900 dark:text-white focus:outline-none"
+                                  className="flex-1 min-w-0 font-mono uppercase text-[10px] bg-white dark:bg-slate-900 border border-blue-400 dark:border-blue-600 rounded px-1.5 py-0.5 text-slate-900 dark:text-white focus:outline-none"
                                 />
                               </div>
-                              <div className="flex items-center gap-1.5">
-                                <span className="text-[10px] font-bold text-slate-500 w-9 shrink-0">
+                              <div className="flex items-center gap-1">
+                                <span className="text-[10px] font-bold text-slate-500 w-7 shrink-0">
                                   PO:
                                 </span>
                                 <input
@@ -4317,16 +4489,16 @@ export const SuratJalanView: React.FC<SuratJalanViewProps> = ({
                                     if (e.key === 'Enter') handleSaveInlineDocEdit(sj);
                                     if (e.key === 'Escape') setInlineDocEditId(null);
                                   }}
-                                  placeholder="INPUT NO. PO..."
-                                  className="flex-1 font-mono uppercase text-[11px] bg-white dark:bg-slate-900 border border-blue-400 dark:border-blue-600 rounded px-2 py-1 text-slate-900 dark:text-white focus:outline-none"
+                                  placeholder="NO. PO..."
+                                  className="flex-1 min-w-0 font-mono uppercase text-[10px] bg-white dark:bg-slate-900 border border-blue-400 dark:border-blue-600 rounded px-1.5 py-0.5 text-slate-900 dark:text-white focus:outline-none"
                                 />
                               </div>
-                              <div className="flex items-center gap-1.5 pt-0.5">
+                              <div className="flex items-center gap-1 pt-0.5">
                                 <button
                                   type="button"
                                   disabled={isSavingInlineDoc}
                                   onClick={() => handleSaveInlineDocEdit(sj)}
-                                  className="inline-flex items-center gap-1 px-2 py-1 rounded bg-emerald-600 hover:bg-emerald-700 text-white text-[10px] font-bold cursor-pointer disabled:opacity-50"
+                                  className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-emerald-600 hover:bg-emerald-700 text-white text-[10px] font-bold cursor-pointer disabled:opacity-50"
                                 >
                                   <Save className="w-3 h-3" />
                                   <span>{isSavingInlineDoc ? 'Simpan...' : 'Simpan'}</span>
@@ -4335,15 +4507,15 @@ export const SuratJalanView: React.FC<SuratJalanViewProps> = ({
                                   type="button"
                                   disabled={isSavingInlineDoc}
                                   onClick={() => setInlineDocEditId(null)}
-                                  className="px-2 py-1 rounded bg-slate-200 dark:bg-slate-700 text-slate-700 dark:text-slate-200 text-[10px] font-semibold cursor-pointer"
+                                  className="px-1.5 py-0.5 rounded bg-slate-200 dark:bg-slate-700 text-slate-700 dark:text-slate-200 text-[10px] font-semibold cursor-pointer"
                                 >
                                   Batal
                                 </button>
                               </div>
                             </div>
                           ) : (
-                            <div className="space-y-1">
-                              <div className="font-mono text-[11px] tabular-nums">
+                            <div className="space-y-0.5 leading-tight whitespace-nowrap">
+                              <div className="font-mono text-[10.5px] tabular-nums">
                                 <span className="text-slate-400 mr-1">SPP:</span>
                                 <span
                                   className={
@@ -4355,7 +4527,7 @@ export const SuratJalanView: React.FC<SuratJalanViewProps> = ({
                                   {displaySpp || 'Belum diisi'}
                                 </span>
                               </div>
-                              <div className="font-mono text-[11px] tabular-nums">
+                              <div className="font-mono text-[10.5px] tabular-nums">
                                 <span className="text-slate-400 mr-1">PO:</span>
                                 <span
                                   className={
@@ -4370,72 +4542,100 @@ export const SuratJalanView: React.FC<SuratJalanViewProps> = ({
                               <button
                                 type="button"
                                 onClick={() => handleStartInlineDocEdit(sj)}
-                                className="inline-flex items-center gap-1 text-[10px] font-bold text-blue-600 dark:text-blue-400 hover:underline cursor-pointer"
+                                className="inline-flex items-center gap-0.5 text-[10px] font-bold text-blue-600 dark:text-blue-400 hover:underline cursor-pointer"
                               >
-                                <Plus className="w-3 h-3" />
-                                <span>{displaySpp || displayPo ? 'Ubah SPP / PO' : 'Input SPP / PO'}</span>
+                                <Plus className="w-2.5 h-2.5" />
+                                <span>{displaySpp || displayPo ? 'Ubah SPP/PO' : 'Input SPP/PO'}</span>
                               </button>
                             </div>
                           )}
                         </td>
-                        <td className="py-2.5 px-3 font-medium text-slate-700 dark:text-slate-300 whitespace-nowrap">
+                        <td className="py-2 px-2 font-medium text-slate-700 dark:text-slate-300 whitespace-nowrap">
                           <div className="font-semibold tabular-nums">
                             {sj.tanggalPengambilanFormatted || sj.tanggal}
                           </div>
                           {sj.waktuCetakFormatted && (
                             <div className="text-[10px] text-slate-400 flex items-center gap-1 mt-0.5 tabular-nums">
-                              <Clock className="w-3 h-3 text-slate-400" />
-                              <span>Cetak: {sj.waktuCetakFormatted}</span>
+                              <Clock className="w-2.5 h-2.5 text-slate-400 shrink-0" />
+                              <span>{sj.waktuCetakFormatted}</span>
                             </div>
                           )}
                         </td>
-                        <td className="py-2.5 px-3 font-medium text-slate-900 dark:text-white">
-                          <div className="font-bold">{sj.ruteTujuanKode}</div>
-                          <div className="text-[10px] text-slate-500 truncate max-w-[200px]">
-                            {sj.ruteTujuanNama}
+                        <td
+                          className="py-2 px-2 font-bold text-slate-900 dark:text-white whitespace-nowrap"
+                          title={`Asal: ${sj.ruteDariNama || '-'} → Tujuan: ${sj.ruteTujuanNama || destShort}`}
+                        >
+                          <div className="inline-flex items-center gap-1">
+                            <span>{originShort}</span>
+                            <ArrowRight className="w-3 h-3 text-slate-400 shrink-0" />
+                            <span>{destShort}</span>
                           </div>
                         </td>
-                        <td className="py-2.5 px-3 font-mono font-bold tracking-wider whitespace-nowrap">
-                          {formatNopolPlate(sj.noPolisi) || sj.noPolisi}
+                        <td className="py-2 px-2 text-slate-800 dark:text-slate-200">
+                          {sjItemDisplayLines.length > 0 ? (
+                            <div className="space-y-0.5 leading-tight">
+                              {sjItemDisplayLines.map((it, itemIdx) => (
+                                <div key={itemIdx}>
+                                  <span className="font-semibold text-slate-900 dark:text-white">
+                                    {it.namaBarang}
+                                  </span>
+                                  <span className="text-[10px] font-mono tabular-nums text-slate-500 dark:text-slate-400 ml-1 whitespace-nowrap">
+                                    ({it.qty.toLocaleString('id-ID')} {it.unitLabel})
+                                  </span>
+                                </div>
+                              ))}
+                            </div>
+                          ) : (
+                            <span className="text-slate-400">-</span>
+                          )}
                         </td>
-                        <td className="py-2.5 px-3">
-                          <div className="font-semibold text-slate-800 dark:text-slate-200">
+                        <td className="py-2 px-2 font-mono font-bold tracking-wide whitespace-nowrap">
+                          {isNopolOutstanding ? '' : formatNopolPlate(sj.noPolisi) || sj.noPolisi}
+                        </td>
+                        <td className="py-2 px-2 leading-tight">
+                          <div
+                            className="font-semibold text-slate-800 dark:text-slate-200 truncate max-w-[155px]"
+                            title={sj.namaVendorArmada}
+                          >
                             {sj.namaVendorArmada}
                           </div>
-                          <div className="text-[10px] text-slate-500">
+                          <div
+                            className="text-[10px] text-slate-500 truncate max-w-[155px]"
+                            title={`${sj.namaDriver || '-'} ${sj.noHpDriver ? `(${sj.noHpDriver})` : ''}`}
+                          >
                             {sj.namaDriver || '-'} {sj.noHpDriver ? `(${sj.noHpDriver})` : ''}
                           </div>
                         </td>
-                        <td className="py-2.5 px-3 text-right font-mono tabular-nums whitespace-nowrap">
+                        <td className="py-2 px-2 text-right font-mono tabular-nums whitespace-nowrap">
                           <div className="font-bold text-slate-900 dark:text-white">
-                            {sj.grandTotalBox} Box
+                            {qtySummaryLabel}
                           </div>
-                          <div className="text-[11px] font-bold text-emerald-600 dark:text-emerald-400">
+                          <div className="text-[10.5px] font-bold text-emerald-600 dark:text-emerald-400">
                             {sj.grandTotalKg.toLocaleString('id-ID')} Kg
                           </div>
                         </td>
-                        <td className="py-2.5 px-3 text-center">
+                        <td className="py-2 px-2 text-center whitespace-nowrap">
                           {confirmDeleteSjId === sj.id ? (
                             <div className="flex items-center justify-center gap-1">
                               <button
                                 type="button"
                                 disabled={isDeletingSj}
                                 onClick={() => handleDeleteSjRow(sj)}
-                                className="px-2 py-1 text-[10px] font-bold bg-rose-600 hover:bg-rose-700 text-white rounded-md cursor-pointer disabled:opacity-50"
+                                className="px-1.5 py-1 text-[10px] font-bold bg-rose-600 hover:bg-rose-700 text-white rounded-md cursor-pointer disabled:opacity-50"
                               >
-                                {isDeletingSj ? 'Menghapus...' : 'Ya, Hapus'}
+                                {isDeletingSj ? '...' : 'Hapus'}
                               </button>
                               <button
                                 type="button"
                                 disabled={isDeletingSj}
                                 onClick={() => setConfirmDeleteSjId(null)}
-                                className="px-2 py-1 text-[10px] font-semibold bg-slate-200 dark:bg-slate-700 text-slate-700 dark:text-slate-200 rounded-md cursor-pointer"
+                                className="px-1.5 py-1 text-[10px] font-semibold bg-slate-200 dark:bg-slate-700 text-slate-700 dark:text-slate-200 rounded-md cursor-pointer"
                               >
                                 Batal
                               </button>
                             </div>
                           ) : (
-                            <div className="flex items-center justify-center gap-1.5">
+                            <div className="flex items-center justify-center gap-1">
                               {onOpenReceiveAllocation && (sj.palletIds?.length || 0) > 0 && (
                                 <button
                                   type="button"
@@ -4724,65 +4924,88 @@ export const SuratJalanView: React.FC<SuratJalanViewProps> = ({
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
                 <div className="relative">
                   <label className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                    Nopol Kendaraan *
+                    Nopol Kendaraan{!editAllowEmptyNopol ? ' *' : ''}
                   </label>
-                  <div className="relative">
-                    <input
-                      type="text"
-                      value={editingRecord.noPolisi}
-                      onFocus={() => setOpenEditNopolDropdown(true)}
-                      onBlur={() => {
-                        setTimeout(() => setOpenEditNopolDropdown(false), 180);
-                      }}
-                      onChange={(e) => {
-                        const formatted = formatNopolPlate(e.target.value);
-                        const norm = normalizeNopol(formatted);
-                        const hist = norm ? vehicleHistoryMap.get(norm) : undefined;
-                        setEditingRecord((prev) => {
-                          if (!prev) return prev;
-                          const shouldAutoFill =
-                            hist && !prev.namaDriver.trim() && !prev.noHpDriver.trim();
-                          const nextDriver = shouldAutoFill
-                            ? (hist.latestDriver || '').toUpperCase()
-                            : prev.namaDriver;
-                          const autoX =
-                            isExpeditionNoneVendor(prev.namaVendorArmada) &&
-                            isTulusOrGhofurDriver(nextDriver);
-                          const curSpp = (prev.noSpp || '').trim();
-                          const curPo = (prev.noPo || '').trim();
-                          return {
-                            ...prev,
-                            noPolisi: formatted,
-                            ...(shouldAutoFill
-                              ? {
-                                  namaDriver: nextDriver,
-                                  noHpDriver: (hist.latestHp || '').toUpperCase()
-                                }
-                              : {}),
-                            ...(autoX && (!curSpp || curSpp === '-') ? { noSpp: 'X' } : {}),
-                            ...(autoX && (!curPo || curPo === '-') ? { noPo: 'X' } : {})
-                          };
-                        });
-                        setOpenEditNopolDropdown(true);
-                      }}
-                      placeholder="Contoh: AB 8996 OE"
-                      className="w-full font-bold uppercase tracking-wider bg-slate-50 dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-lg pl-3 pr-8 py-2"
-                    />
-                    {vehicleHistoryList.length > 0 && (
-                      <button
-                        type="button"
-                        onMouseDown={(e) => {
-                          e.preventDefault();
-                          setOpenEditNopolDropdown((v) => !v);
+                  <div className="flex items-center gap-2">
+                    <div className="relative flex-1">
+                      <input
+                        type="text"
+                        disabled={editAllowEmptyNopol}
+                        value={editingRecord.noPolisi}
+                        onFocus={() => {
+                          if (!editAllowEmptyNopol) setOpenEditNopolDropdown(true);
                         }}
-                        className="absolute right-2 top-1/2 -translate-y-1/2 p-1 text-slate-400 hover:text-blue-600 cursor-pointer"
-                      >
-                        <ChevronDown className={`w-4 h-4 transition-transform ${openEditNopolDropdown ? 'rotate-180' : ''}`} />
-                      </button>
-                    )}
+                        onBlur={() => {
+                          setTimeout(() => setOpenEditNopolDropdown(false), 180);
+                        }}
+                        onChange={(e) => {
+                          setEditAllowEmptyNopol(false);
+                          const formatted = formatNopolPlate(e.target.value);
+                          const norm = normalizeNopol(formatted);
+                          const hist = norm ? vehicleHistoryMap.get(norm) : undefined;
+                          setEditingRecord((prev) => {
+                            if (!prev) return prev;
+                            const shouldAutoFill =
+                              hist && !prev.namaDriver.trim() && !prev.noHpDriver.trim();
+                            const nextDriver = shouldAutoFill
+                              ? (hist.latestDriver || '').toUpperCase()
+                              : prev.namaDriver;
+                            const autoX =
+                              isExpeditionNoneVendor(prev.namaVendorArmada) &&
+                              isTulusOrGhofurDriver(nextDriver);
+                            const curSpp = (prev.noSpp || '').trim();
+                            const curPo = (prev.noPo || '').trim();
+                            return {
+                              ...prev,
+                              noPolisi: formatted,
+                              ...(shouldAutoFill
+                                ? {
+                                    namaDriver: nextDriver,
+                                    noHpDriver: (hist.latestHp || '').toUpperCase()
+                                  }
+                                : {}),
+                              ...(autoX && (!curSpp || curSpp === '-') ? { noSpp: 'X' } : {}),
+                              ...(autoX && (!curPo || curPo === '-') ? { noPo: 'X' } : {})
+                            };
+                          });
+                          setOpenEditNopolDropdown(true);
+                        }}
+                        placeholder="Contoh: AB 8996 OE"
+                        className="w-full font-bold uppercase tracking-wider bg-slate-50 dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-lg pl-3 pr-8 py-2 disabled:opacity-50 disabled:cursor-not-allowed"
+                      />
+                      {vehicleHistoryList.length > 0 && (
+                        <button
+                          type="button"
+                          disabled={editAllowEmptyNopol}
+                          onMouseDown={(e) => {
+                            e.preventDefault();
+                            if (!editAllowEmptyNopol) {
+                              setOpenEditNopolDropdown((v) => !v);
+                            }
+                          }}
+                          className="absolute right-2 top-1/2 -translate-y-1/2 p-1 text-slate-400 hover:text-blue-600 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+                        >
+                          <ChevronDown className={`w-4 h-4 transition-transform ${openEditNopolDropdown ? 'rotate-180' : ''}`} />
+                        </button>
+                      )}
+                    </div>
+                    <input
+                      type="checkbox"
+                      checked={editAllowEmptyNopol}
+                      onChange={(e) => {
+                        const checked = e.target.checked;
+                        setEditAllowEmptyNopol(checked);
+                        if (checked) {
+                          setOpenEditNopolDropdown(false);
+                          setEditingRecord((prev) => (prev ? { ...prev, noPolisi: '' } : prev));
+                        }
+                      }}
+                      aria-label="Kosongkan nopol sementara"
+                      className="w-4 h-4 shrink-0 rounded border-slate-300 dark:border-slate-600 accent-rose-600 cursor-pointer"
+                    />
                   </div>
 
-                  {openEditNopolDropdown && vehicleHistoryList.length > 0 && (
+                  {openEditNopolDropdown && !editAllowEmptyNopol && vehicleHistoryList.length > 0 && (
                     <div className="absolute z-30 left-0 right-0 sm:min-w-[300px] mt-1 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl shadow-xl max-h-56 overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800">
                       {vehicleHistoryList
                         .filter((v) => {
@@ -4797,6 +5020,7 @@ export const SuratJalanView: React.FC<SuratJalanViewProps> = ({
                               type="button"
                               onMouseDown={(e) => {
                                 e.preventDefault();
+                                setEditAllowEmptyNopol(false);
                                 setEditingRecord((prev) => {
                                   if (!prev) return prev;
                                   const nextDriver = (v.latestDriver || prev.namaDriver || '').toUpperCase();

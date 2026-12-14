@@ -3017,7 +3017,8 @@ export const SuratJalanPrintModal: React.FC<SuratJalanPrintModalProps> = ({
                       : 'bg-slate-100 dark:bg-slate-900 text-slate-700 dark:text-slate-300 hover:bg-blue-50'
                   }`}
                 >
-                  SJ #{idx + 1}: {sj.noSuratJalan} ({sj.noPolisi})
+                  SJ #{idx + 1}: {sj.noSuratJalan}
+                  {sj.noPolisi?.trim() ? ` (${sj.noPolisi})` : ''}
                 </button>
               ))}
               <span className="ml-auto text-[11px] text-slate-500">

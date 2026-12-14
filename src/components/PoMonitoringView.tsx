@@ -295,11 +295,11 @@ export const PoMonitoringView: React.FC<PoMonitoringViewProps> = ({
   const [isSubmitting, setIsSubmitting] = useState<boolean>(false);
   const [successNotice, setSuccessNotice] = useState<string | null>(null);
 
-  // Filter & table state
+  // Filter & table state (default mengikuti bulan & tahun berjalan)
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [statusFilter, setStatusFilter] = useState<'ALL' | PoRequestStatus>('ALL');
-  const [monthFilter, setMonthFilter] = useState<string>('ALL');
-  const [yearFilter, setYearFilter] = useState<string>('ALL');
+  const [monthFilter, setMonthFilter] = useState<string>(String(currentMonth));
+  const [yearFilter, setYearFilter] = useState<string>(String(currentYear));
   const [expandedPoId, setExpandedPoId] = useState<string | null>(null);
   const [deleteConfirmId, setDeleteConfirmId] = useState<string | null>(null);
 
@@ -656,11 +656,11 @@ export const PoMonitoringView: React.FC<PoMonitoringViewProps> = ({
       setCustomNamaBarang('');
       setCatatan('');
       setSuccessNotice(
-        `PO ${noPo} (${selectedSite} · ${finalNamaBarang} · ${formatNumber(record.qtyPermintaan)} ${satuan}) berhasil disimpan.`
+        `Order ${noPo} (${selectedSite} · ${finalNamaBarang} · ${formatNumber(record.qtyPermintaan)} ${satuan}) berhasil disimpan.`
       );
     } catch (err) {
       console.error(err);
-      setFormError('Gagal menyimpan permintaan PO. Silakan coba lagi.');
+      setFormError('Gagal menyimpan permintaan Order. Silakan coba lagi.');
     } finally {
       setIsSubmitting(false);
     }
@@ -748,10 +748,10 @@ export const PoMonitoringView: React.FC<PoMonitoringViewProps> = ({
             />
             <div className="min-w-0">
               <h1 className="text-sm sm:text-lg font-extrabold tracking-tight text-slate-950 dark:text-white truncate">
-                Monitoring Permintaan PO Produk Instant Coffee SJA 3
+                Monitoring Permintaan Order Produk Instant Coffee SJA 3
               </h1>
               <p className="text-[11px] sm:text-xs text-slate-500 dark:text-slate-400 truncate">
-                Pengisian permintaan PO Bahan Baku SJA · Penomoran otomatis per SJA &amp; per tahun · Realisasi 1 rit FIFO
+                Pengisian permintaan Order Bahan Baku SJA · Penomoran otomatis per SJA &amp; per tahun · Realisasi 1 rit FIFO
               </p>
             </div>
           </div>
@@ -850,7 +850,7 @@ export const PoMonitoringView: React.FC<PoMonitoringViewProps> = ({
             </div>
             <div>
               <h3 className="text-sm sm:text-base font-extrabold text-slate-950 dark:text-white">
-                Pengisian Permintaan PO · {selectedSite}
+                Pengisian Permintaan Order · {selectedSite}
               </h3>
               <p className="text-xs text-slate-500 dark:text-slate-400">
                 Item diambil dari User Management → Barang kategori{' '}
@@ -861,7 +861,7 @@ export const PoMonitoringView: React.FC<PoMonitoringViewProps> = ({
 
           <div className="flex items-center gap-3 bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700 rounded-xl px-3.5 py-2 self-start sm:self-auto">
             <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
-              No. PO Berikutnya
+              No. Order Berikutnya
             </span>
             <span className="font-mono tabular-nums text-sm font-extrabold text-blue-600 dark:text-cyan-400">
               {previewNoPo}
@@ -878,7 +878,7 @@ export const PoMonitoringView: React.FC<PoMonitoringViewProps> = ({
               </p>
               <p className="mt-0.5 text-amber-800 dark:text-amber-300">
                 Hubungi admin gudang untuk menambahkan kategori <strong>Bahan Baku SJA</strong> pada
-                master barang agar muncul di pilihan item PO.
+                master barang agar muncul di pilihan item Order.
               </p>
             </div>
           </div>
@@ -947,13 +947,13 @@ export const PoMonitoringView: React.FC<PoMonitoringViewProps> = ({
 
                 <div>
                   <label className="block text-[10px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 mb-1">
-                    Nama Item di PO (Dapat Diedit)
+                    Nama Item di Order (Dapat Diedit)
                   </label>
                   <input
                     type="text"
                     value={effectiveNamaBarang}
                     onChange={(e) => setCustomNamaBarang(e.target.value)}
-                    placeholder="Nama item untuk PO"
+                    placeholder="Nama item untuk Order"
                     className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/80 px-3 py-2 text-xs font-semibold text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-blue-500"
                   />
                 </div>
@@ -991,7 +991,7 @@ export const PoMonitoringView: React.FC<PoMonitoringViewProps> = ({
                 type="text"
                 value={catatan}
                 onChange={(e) => setCatatan(e.target.value)}
-                placeholder="Catatan permintaan PO (opsional)"
+                placeholder="Catatan permintaan Order (opsional)"
                 className="flex-1 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 px-3.5 py-2.5 text-xs text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-blue-500"
               />
               <button
@@ -1000,7 +1000,7 @@ export const PoMonitoringView: React.FC<PoMonitoringViewProps> = ({
                 className="inline-flex items-center justify-center gap-2 px-5 py-2.5 rounded-xl text-xs sm:text-sm font-extrabold bg-blue-600 hover:bg-blue-700 disabled:opacity-60 text-white shadow-sm transition-colors cursor-pointer shrink-0"
               >
                 <Plus className="w-4 h-4" />
-                <span>{isSubmitting ? 'Menyimpan...' : `Buat PO ${previewNoPo}`}</span>
+                <span>{isSubmitting ? 'Menyimpan...' : `Buat Order ${previewNoPo}`}</span>
               </button>
             </div>
 
@@ -1037,7 +1037,7 @@ export const PoMonitoringView: React.FC<PoMonitoringViewProps> = ({
           <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3">
             <div>
               <h3 className="text-sm sm:text-base font-extrabold text-slate-950 dark:text-white">
-                Daftar Monitoring Permintaan PO · {selectedSite}
+                Daftar Monitoring Permintaan Order · {selectedSite}
               </h3>
               <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-500 dark:text-slate-400">
                 <span>
@@ -1065,7 +1065,7 @@ export const PoMonitoringView: React.FC<PoMonitoringViewProps> = ({
                   type="text"
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
-                  placeholder="Cari No PO atau item..."
+                  placeholder="Cari No Order atau item..."
                   className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 pl-8 pr-3 py-2 text-xs text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-blue-500"
                 />
               </div>
@@ -1108,15 +1108,15 @@ export const PoMonitoringView: React.FC<PoMonitoringViewProps> = ({
               </select>
 
               {(statusFilter !== 'ALL' ||
-                monthFilter !== 'ALL' ||
-                yearFilter !== 'ALL' ||
+                monthFilter !== String(currentMonth) ||
+                yearFilter !== String(currentYear) ||
                 searchQuery.trim() !== '') && (
                 <button
                   type="button"
                   onClick={() => {
                     setStatusFilter('ALL');
-                    setMonthFilter('ALL');
-                    setYearFilter('ALL');
+                    setMonthFilter(String(currentMonth));
+                    setYearFilter(String(currentYear));
                     setSearchQuery('');
                   }}
                   className="px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 text-xs font-semibold text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors cursor-pointer"
@@ -1140,7 +1140,7 @@ export const PoMonitoringView: React.FC<PoMonitoringViewProps> = ({
                 <span className="text-xs font-bold text-blue-600 dark:text-cyan-400">Kg</span>
               </div>
               <div className="text-[11px] text-blue-700/80 dark:text-cyan-300/80 mt-0.5 font-mono tabular-nums">
-                {selectedSite} · {filteredRows.length} PO tampil
+                {selectedSite} · {filteredRows.length} Order tampil
                 {monthFilter !== 'ALL' ? ` · ${getMonthLabel(Number(monthFilter))}` : ''}
                 {yearFilter !== 'ALL' ? ` ${yearFilter}` : ''}
               </div>
@@ -1171,10 +1171,10 @@ export const PoMonitoringView: React.FC<PoMonitoringViewProps> = ({
           </div>
 
           <div className="text-[11px] text-slate-500 dark:text-slate-400 bg-slate-50 dark:bg-slate-800/50 border border-slate-200/80 dark:border-slate-700/70 rounded-xl px-3.5 py-2">
-            Realisasi dihitung otomatis dari total pengiriman Surat Jalan (FIFO PO awal terisi lebih
-            dulu). Batas toleransi QTY PO adalah <strong>±10%</strong> (realisasi ≥ 90% otomatis
+            Realisasi dihitung otomatis dari total pengiriman Surat Jalan (FIFO Order awal terisi lebih
+            dulu). Batas toleransi QTY Order adalah <strong>±10%</strong> (realisasi ≥ 90% otomatis
             berstatus <strong>Completed</strong>), dan jika sisa belum genap 1 rit serta melewati
-            batas +10%, seluruh 1 rit dialihkan ke PO selanjutnya dan PO sebelumnya otomatis{' '}
+            batas +10%, seluruh 1 rit dialihkan ke Order selanjutnya dan Order sebelumnya otomatis{' '}
             <strong>Completed</strong>.
           </div>
         </div>
@@ -1184,10 +1184,10 @@ export const PoMonitoringView: React.FC<PoMonitoringViewProps> = ({
           <div className="p-10 text-center">
             <Package className="w-9 h-9 text-slate-300 dark:text-slate-600 mx-auto mb-2.5" />
             <p className="text-sm font-bold text-slate-700 dark:text-slate-300">
-              Belum ada data permintaan PO yang sesuai filter
+              Belum ada data permintaan Order yang sesuai filter
             </p>
             <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-              Isi form Pengisian Permintaan di atas untuk menerbitkan No PO baru (contoh: {previewNoPo}).
+              Isi form Pengisian Permintaan di atas untuk menerbitkan No Order baru (contoh: {previewNoPo}).
             </p>
           </div>
         ) : (
@@ -1195,12 +1195,12 @@ export const PoMonitoringView: React.FC<PoMonitoringViewProps> = ({
             <table className="w-full text-left border-collapse">
               <thead>
                 <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50/90 dark:bg-slate-800/60 text-[11px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
-                  <th className="py-3 px-4">No PO</th>
+                  <th className="py-3 px-4">No Order</th>
                   <th className="py-3 px-4">Bulan</th>
                   <th className="py-3 px-4">Nama Item</th>
-                  <th className="py-3 px-4 text-right">QTY PO</th>
+                  <th className="py-3 px-4 text-right">QTY Order</th>
                   <th className="py-3 px-4 text-right">QTY Realisasi</th>
-                  <th className="py-3 px-4 w-36">% PO</th>
+                  <th className="py-3 px-4 w-36">% Order</th>
                   <th className="py-3 px-4">Status</th>
                   <th className="py-3 px-4 text-right">Aksi</th>
                 </tr>
@@ -1310,7 +1310,7 @@ export const PoMonitoringView: React.FC<PoMonitoringViewProps> = ({
                               type="button"
                               onClick={() => openEditModal(row)}
                               className="p-1.5 rounded-lg text-slate-500 hover:text-blue-600 hover:bg-blue-50 dark:hover:bg-blue-950/40 transition-colors cursor-pointer"
-                              title="Edit Permintaan PO"
+                              title="Edit Permintaan Order"
                             >
                               <Edit3 className="w-4 h-4" />
                             </button>
@@ -1341,7 +1341,7 @@ export const PoMonitoringView: React.FC<PoMonitoringViewProps> = ({
                                 type="button"
                                 onClick={() => setDeleteConfirmId(row.id)}
                                 className="p-1.5 rounded-lg text-slate-500 hover:text-red-600 hover:bg-red-50 dark:hover:bg-red-950/40 transition-colors cursor-pointer"
-                                title="Hapus PO"
+                                title="Hapus Order"
                               >
                                 <Trash2 className="w-4 h-4" />
                               </button>
@@ -1355,7 +1355,7 @@ export const PoMonitoringView: React.FC<PoMonitoringViewProps> = ({
                           <td colSpan={8} className="px-4 py-3">
                             {row.matchedRits.length === 0 ? (
                               <p className="text-xs text-slate-500 dark:text-slate-400">
-                                Belum ada Surat Jalan pengiriman yang masuk ke PO {row.noPo}.
+                                Belum ada Surat Jalan pengiriman yang masuk ke Order {row.noPo}.
                               </p>
                             ) : (
                               <div className="space-y-1.5">
@@ -1403,7 +1403,7 @@ export const PoMonitoringView: React.FC<PoMonitoringViewProps> = ({
             <div className="flex items-center justify-between pb-3 mb-4 border-b border-slate-100 dark:border-slate-800">
               <div>
                 <h4 className="text-base font-extrabold text-slate-950 dark:text-white">
-                  Edit Permintaan PO · {editingPo.noPo}
+                  Edit Permintaan Order · {editingPo.noPo}
                 </h4>
                 <p className="text-xs text-slate-500 dark:text-slate-400">
                   {editingPo.site} · {editingPo.namaBarang}
@@ -1461,7 +1461,7 @@ export const PoMonitoringView: React.FC<PoMonitoringViewProps> = ({
                   required
                   value={editNamaBarang}
                   onChange={(e) => setEditNamaBarang(e.target.value)}
-                  placeholder="Nama item PO"
+                  placeholder="Nama item Order"
                   className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-xs font-semibold text-slate-900 dark:text-white"
                 />
               </div>
