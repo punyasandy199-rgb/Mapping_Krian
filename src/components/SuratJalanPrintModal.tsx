@@ -1265,8 +1265,11 @@ export const SuratJalanPrintModal: React.FC<SuratJalanPrintModalProps> = ({
     currentY += 6.0;
 
     // 4. INTRODUCTORY LINE (Wajib 1 baris utuh selebar contentWidth)
+    const rawNopol = (targetRecord.noPolisi || '').trim();
+    const isNopolEmpty = !rawNopol || rawNopol === '-';
+    const nopolInsideParens = isNopolEmpty ? '                          ' : ` ${rawNopol} `;
     const introPrefix = 'Bersama ini kendaraan';
-    const introSuffix = `( ${targetRecord.noPolisi || '-'} ), kami ada kirim barang-barang tersebut dibawah ini:`;
+    const introSuffix = `(${nopolInsideParens}), kami ada kirim barang-barang tersebut dibawah ini:`;
     let introFontSize = 9.5;
     let gapBeforeVendor = 6.5;
     let gapAfterVendor = 6.5;
@@ -1905,7 +1908,13 @@ export const SuratJalanPrintModal: React.FC<SuratJalanPrintModalProps> = ({
                   <span>Bersama ini kendaraan</span>
                   <span className="font-bold">{extInfo.vendorDisplay}</span>
                   <span>
-                    ( {targetRecord.noPolisi || '-'} ), kami ada kirim barang-barang tersebut dibawah ini:
+                    (
+                    {!targetRecord.noPolisi?.trim() || targetRecord.noPolisi.trim() === '-' ? (
+                      <span className="inline-block w-24 print:w-[24mm]" aria-hidden="true" />
+                    ) : (
+                      ` ${targetRecord.noPolisi.trim()} `
+                    )}
+                    ), kami ada kirim barang-barang tersebut dibawah ini:
                   </span>
                 </div>
 
