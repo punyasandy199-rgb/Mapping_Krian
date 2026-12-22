@@ -16,8 +16,7 @@ import {
   Layers,
   Copy,
   AlertCircle,
-  Check,
-  Ruler
+  Check
 } from 'lucide-react';
 
 interface Sja3RackSettingsModalProps {
@@ -27,13 +26,43 @@ interface Sja3RackSettingsModalProps {
   onSave: (updatedWarehouse: MasterWarehouse) => void;
 }
 
+interface RackLevelDraft {
+  level: number;
+  maxPallets: string;
+}
+
+interface RackDraft {
+  code: string;
+  rowCount: string;
+  keterangan: string;
+  levels: RackLevelDraft[];
+}
+
+const parsePositiveInt = (raw: string, max: number): number | null => {
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) return null;
+  const parsed = parseInt(trimmed, 10);
+  if (!Number.isFinite(parsed) || parsed < 1 || parsed > max) return null;
+  return parsed;
+};
+
+const toDraft = (rack: RackDefinition): RackDraft => ({
+  code: rack.code,
+  rowCount: String(rack.rowCount),
+  keterangan: rack.keterangan || '',
+  levels: rack.levels.map((lv, idx) => ({
+    level: idx + 1,
+    maxPallets: String(lv.maxPallets)
+  }))
+});
+
 export const Sja3RackSettingsModal: React.FC<Sja3RackSettingsModalProps> = ({
   isOpen,
   warehouse,
   onClose,
   onSave
 }) => {
-  const [racks, setRacks] = useState<RackDefinition[]>([]);
+  const [racks, setRacks] = useState<RackDraft[]>([]);
   const [selectedIndex, setSelectedIndex] = useState<number>(0);
   const [newRackCode, setNewRackCode] = useState('');
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -46,8 +75,8 @@ export const Sja3RackSettingsModal: React.FC<Sja3RackSettingsModalProps> = ({
     const initial = getRackDefinitionsForWarehouse(warehouse);
     setRacks(
       initial.length > 0
-        ? initial.map((r) => ({ ...r, levels: r.levels.map((l) => ({ ...l })) }))
-        : DEFAULT_SJA3_RACK_DEFINITIONS.map((r) => ({ ...r, levels: r.levels.map((l) => ({ ...l })) }))
+        ? initial.map(toDraft)
+        : DEFAULT_SJA3_RACK_DEFINITIONS.map(toDraft)
     );
     setSelectedIndex(0);
     setNewRackCode('');
@@ -63,25 +92,51 @@ export const Sja3RackSettingsModal: React.FC<Sja3RackSettingsModalProps> = ({
     let totalSlots = 0;
     let totalCapacity = 0;
     racks.forEach((r) => {
-      const levelCapSum = r.levels.reduce((s, lv) => s + (Math.max(1, Number(lv.maxPallets) || 1)), 0);
-      totalSlots += r.rowCount * r.levels.length;
-      totalCapacity += r.rowCount * levelCapSum;
+      const parsedRows = parsePositiveInt(r.rowCount, 52) ?? 0;
+      const levelCapSum = r.levels.reduce(
+        (s, lv) => s + (parsePositiveInt(lv.maxPallets, 100) ?? 0),
+        0
+      );
+      totalSlots += parsedRows * r.levels.length;
+      totalCapacity += parsedRows * levelCapSum;
     });
     return { rackCount: racks.length, totalSlots, totalCapacity };
   }, [racks]);
 
   const activeRackPreview = useMemo(() => {
-    if (!activeRack) return { rowLetters: [] as string[], slotCodes: [] as string[], capacity: 0 };
-    const rowLetters = getRackRowLetters(activeRack.rowCount);
-    const slotCodes = getRackSlotCodes(activeRack);
-    const levelCapSum = activeRack.levels.reduce(
-      (s, lv) => s + Math.max(1, Number(lv.maxPallets) || 1),
-      0
-    );
+    if (!activeRack) {
+      return {
+        parsedRows: null as number | null,
+        rowLetters: [] as string[],
+        slotCodes: [] as string[],
+        capacity: 0
+      };
+    }
+    const parsedRows = parsePositiveInt(activeRack.rowCount, 52);
+    if (parsedRows === null) {
+      return {
+        parsedRows: null,
+        rowLetters: [] as string[],
+        slotCodes: [] as string[],
+        capacity: 0
+      };
+    }
+    const rowLetters = getRackRowLetters(parsedRows);
+    const previewDef: RackDefinition = {
+      code: activeRack.code || '?',
+      rowCount: parsedRows,
+      levels: activeRack.levels.map((lv, idx) => ({
+        level: idx + 1,
+        maxPallets: parsePositiveInt(lv.maxPallets, 100) ?? 0
+      }))
+    };
+    const slotCodes = getRackSlotCodes(previewDef);
+    const levelCapSum = previewDef.levels.reduce((s, lv) => s + lv.maxPallets, 0);
     return {
+      parsedRows,
       rowLetters,
       slotCodes,
-      capacity: activeRack.rowCount * levelCapSum
+      capacity: parsedRows * levelCapSum
     };
   }, [activeRack]);
 
@@ -92,7 +147,7 @@ export const Sja3RackSettingsModal: React.FC<Sja3RackSettingsModalProps> = ({
     setTimeout(() => setNoticeMsg(null), 2600);
   };
 
-  const updateActiveRack = (updater: (rack: RackDefinition) => RackDefinition) => {
+  const updateActiveRack = (updater: (rack: RackDraft) => RackDraft) => {
     setRacks((prev) =>
       prev.map((r, idx) => (idx === selectedIndex ? updater(r) : r))
     );
@@ -104,21 +159,23 @@ export const Sja3RackSettingsModal: React.FC<Sja3RackSettingsModalProps> = ({
     updateActiveRack((r) => ({ ...r, code: cleaned }));
   };
 
-  const handleRowCountChange = (val: string) => {
-    const parsed = parseInt(val, 10);
-    const safe = Number.isFinite(parsed) ? Math.max(1, Math.min(52, parsed)) : 1;
-    updateActiveRack((r) => ({ ...r, rowCount: safe }));
+  const handleRowCountChange = (raw: string) => {
+    const digitsOnly = raw.replace(/\D/g, '').slice(0, 2);
+    updateActiveRack((r) => ({ ...r, rowCount: digitsOnly }));
   };
 
   const handleAddLevel = () => {
     updateActiveRack((r) => {
       const maxLevel = r.levels.reduce((m, l) => Math.max(m, l.level), 0);
-      const lastCap = r.levels[r.levels.length - 1]?.maxPallets || 7;
+      const lastValidCap = parsePositiveInt(
+        r.levels[r.levels.length - 1]?.maxPallets || '',
+        100
+      );
       return {
         ...r,
         levels: [
           ...r.levels,
-          { level: maxLevel + 1, maxPallets: lastCap, heightLabel: '' }
+          { level: maxLevel + 1, maxPallets: String(lastValidCap ?? 7) }
         ]
       };
     });
@@ -133,39 +190,58 @@ export const Sja3RackSettingsModal: React.FC<Sja3RackSettingsModalProps> = ({
     });
   };
 
-  const handleUpdateLevel = (
-    levelIdx: number,
-    patch: Partial<{ maxPallets: number; heightLabel: string }>
-  ) => {
+  const handleLevelMaxPalletsChange = (levelIdx: number, raw: string) => {
+    const digitsOnly = raw.replace(/\D/g, '').slice(0, 3);
     updateActiveRack((r) => ({
       ...r,
-      levels: r.levels.map((lv, idx) => (idx === levelIdx ? { ...lv, ...patch } : lv))
+      levels: r.levels.map((lv, idx) =>
+        idx === levelIdx ? { ...lv, maxPallets: digitsOnly } : lv
+      )
     }));
   };
 
   const handleApplyLevel1CapToRack = () => {
     if (!activeRack || activeRack.levels.length === 0) return;
-    const cap1 = Math.max(1, Number(activeRack.levels[0].maxPallets) || 7);
+    const cap1 = parsePositiveInt(activeRack.levels[0].maxPallets, 100);
+    if (cap1 === null) {
+      setErrorMsg('Isi Maks. Pallet pada Tingkat 1 (angka 1–100) terlebih dahulu.');
+      return;
+    }
     updateActiveRack((r) => ({
       ...r,
-      levels: r.levels.map((lv) => ({ ...lv, maxPallets: cap1 }))
+      levels: r.levels.map((lv) => ({ ...lv, maxPallets: String(cap1) }))
     }));
     showTempNotice(`Maks. ${cap1} pallet diterapkan ke semua tingkat di Rak ${activeRack.code}.`);
   };
 
   const handleApplyActiveStructureToAllRacks = () => {
     if (!activeRack) return;
-    const templateRows = activeRack.rowCount;
-    const templateLevels = activeRack.levels.map((lv) => ({ ...lv }));
+    const parsedRows = parsePositiveInt(activeRack.rowCount, 52);
+    if (parsedRows === null) {
+      setErrorMsg(`Jumlah baris Rak ${activeRack.code || '?'} harus angka antara 1 sampai 52.`);
+      return;
+    }
+    for (let i = 0; i < activeRack.levels.length; i++) {
+      const cap = parsePositiveInt(activeRack.levels[i].maxPallets, 100);
+      if (cap === null) {
+        setErrorMsg(`Maks. Pallet pada Tingkat ${i + 1} Rak ${activeRack.code || '?'} harus angka 1–100.`);
+        return;
+      }
+    }
+    const templateRowCount = String(parsedRows);
+    const templateLevels = activeRack.levels.map((lv, idx) => ({
+      level: idx + 1,
+      maxPallets: String(parsePositiveInt(lv.maxPallets, 100)!)
+    }));
     setRacks((prev) =>
       prev.map((r) => ({
         ...r,
-        rowCount: templateRows,
+        rowCount: templateRowCount,
         levels: templateLevels.map((lv) => ({ ...lv }))
       }))
     );
     showTempNotice(
-      `Struktur Rak ${activeRack.code} (${templateLevels.length} tingkat, ${templateRows} baris) diterapkan ke seluruh rak.`
+      `Struktur Rak ${activeRack.code} (${templateLevels.length} tingkat, ${parsedRows} baris) diterapkan ke seluruh rak.`
     );
   };
 
@@ -180,9 +256,11 @@ export const Sja3RackSettingsModal: React.FC<Sja3RackSettingsModalProps> = ({
       return;
     }
     const baseLevels = activeRack ? activeRack.levels.length : 4;
-    const baseRows = activeRack ? activeRack.rowCount : 10;
-    const baseMax = activeRack?.levels?.[0]?.maxPallets || 7;
-    const nextRack = createDefaultRackDefinition(cleaned, baseLevels, baseRows, baseMax);
+    const baseRows = activeRack ? (parsePositiveInt(activeRack.rowCount, 52) ?? 10) : 10;
+    const baseMax = activeRack?.levels?.[0]
+      ? (parsePositiveInt(activeRack.levels[0].maxPallets, 100) ?? 7)
+      : 7;
+    const nextRack = toDraft(createDefaultRackDefinition(cleaned, baseLevels, baseRows, baseMax));
     setRacks((prev) => {
       const next = [...prev, nextRack];
       setSelectedIndex(next.length - 1);
@@ -206,12 +284,7 @@ export const Sja3RackSettingsModal: React.FC<Sja3RackSettingsModalProps> = ({
   };
 
   const handleResetDefaults = () => {
-    setRacks(
-      DEFAULT_SJA3_RACK_DEFINITIONS.map((r) => ({
-        ...r,
-        levels: r.levels.map((l) => ({ ...l }))
-      }))
-    );
+    setRacks(DEFAULT_SJA3_RACK_DEFINITIONS.map(toDraft));
     setSelectedIndex(0);
     setConfirmReset(false);
     setErrorMsg(null);
@@ -220,33 +293,59 @@ export const Sja3RackSettingsModal: React.FC<Sja3RackSettingsModalProps> = ({
 
   const handleSave = () => {
     const seen = new Set<string>();
-    for (const r of racks) {
+    const sanitizedRacks: RackDefinition[] = [];
+
+    for (let rIdx = 0; rIdx < racks.length; rIdx++) {
+      const r = racks[rIdx];
       const code = (r.code || '').trim().toUpperCase();
       if (!code || !/^[A-Z]{1,4}$/.test(code)) {
+        setSelectedIndex(rIdx);
         setErrorMsg('Setiap Rak wajib memiliki kode huruf (1–4 huruf, tanpa angka).');
         return;
       }
       if (seen.has(code)) {
+        setSelectedIndex(rIdx);
         setErrorMsg(`Terdapat kode Rak duplikat: "${code}". Pastikan setiap kode unik.`);
         return;
       }
       seen.add(code);
+
+      const parsedRows = parsePositiveInt(r.rowCount, 52);
+      if (parsedRows === null) {
+        setSelectedIndex(rIdx);
+        setErrorMsg(`Jumlah baris Rak ${code} harus diisi angka antara 1 sampai 52.`);
+        return;
+      }
+
       if (!r.levels || r.levels.length === 0) {
+        setSelectedIndex(rIdx);
         setErrorMsg(`Rak ${code} minimal harus memiliki 1 tingkat.`);
         return;
       }
-    }
 
-    const sanitizedRacks: RackDefinition[] = racks.map((r) => ({
-      code: r.code.trim().toUpperCase(),
-      rowCount: Math.max(1, Math.min(52, Math.floor(Number(r.rowCount) || 10))),
-      keterangan: (r.keterangan || '').trim(),
-      levels: r.levels.map((lv, idx) => ({
-        level: idx + 1,
-        maxPallets: Math.max(1, Math.min(100, Math.floor(Number(lv.maxPallets) || 7))),
-        heightLabel: (lv.heightLabel || '').trim()
-      }))
-    }));
+      const sanitizedLevels = [];
+      for (let lvIdx = 0; lvIdx < r.levels.length; lvIdx++) {
+        const cap = parsePositiveInt(r.levels[lvIdx].maxPallets, 100);
+        if (cap === null) {
+          setSelectedIndex(rIdx);
+          setErrorMsg(
+            `Maks. Pallet pada Tingkat ${lvIdx + 1} Rak ${code} harus diisi angka antara 1 sampai 100.`
+          );
+          return;
+        }
+        sanitizedLevels.push({
+          level: lvIdx + 1,
+          maxPallets: cap
+        });
+      }
+
+      sanitizedRacks.push({
+        code,
+        rowCount: parsedRows,
+        keterangan: (r.keterangan || '').trim(),
+        levels: sanitizedLevels
+      });
+    }
 
     const rackCodesLabel =
       sanitizedRacks.length > 3
@@ -261,6 +360,10 @@ export const Sja3RackSettingsModal: React.FC<Sja3RackSettingsModalProps> = ({
     });
     onClose();
   };
+
+  const isRowCountInvalid = activeRack
+    ? parsePositiveInt(activeRack.rowCount, 52) === null
+    : false;
 
   return (
     <div
@@ -348,12 +451,14 @@ export const Sja3RackSettingsModal: React.FC<Sja3RackSettingsModalProps> = ({
             <div className="flex-1 overflow-y-auto p-2 space-y-1">
               {racks.map((r, idx) => {
                 const isSelected = idx === selectedIndex;
-                const firstRow = getRackRowLetters(r.rowCount)[0] || 'a';
-                const lastRow = getRackRowLetters(r.rowCount)[r.rowCount - 1] || 'a';
-                const slotCount = r.rowCount * r.levels.length;
+                const parsedRows = parsePositiveInt(r.rowCount, 52);
+                const letters = parsedRows ? getRackRowLetters(parsedRows) : [];
+                const rangeLabel =
+                  letters.length > 0 ? `Baris ${letters[0]}–${letters[letters.length - 1]}` : 'Baris belum valid';
+                const slotCount = (parsedRows ?? 0) * r.levels.length;
                 return (
                   <div
-                    key={`${r.code}-${idx}`}
+                    key={`rack-item-${idx}`}
                     onClick={() => {
                       setSelectedIndex(idx);
                       setConfirmDeleteIdx(null);
@@ -369,7 +474,7 @@ export const Sja3RackSettingsModal: React.FC<Sja3RackSettingsModalProps> = ({
                         Rak {r.code || '?'}
                       </div>
                       <div className="text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
-                        {r.levels.length} tingkat &middot; Baris {firstRow}–{lastRow} &middot; {slotCount} lokasi
+                        {r.levels.length} tingkat &middot; {rangeLabel} &middot; {slotCount} lokasi
                       </div>
                     </div>
 
@@ -438,15 +543,21 @@ export const Sja3RackSettingsModal: React.FC<Sja3RackSettingsModalProps> = ({
                     </label>
                     <div className="flex items-center gap-2">
                       <input
-                        type="number"
-                        min={1}
-                        max={52}
+                        type="text"
+                        inputMode="numeric"
                         value={activeRack.rowCount}
                         onChange={(e) => handleRowCountChange(e.target.value)}
-                        className="w-24 font-mono text-sm font-bold px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-blue-500 tabular-nums"
+                        placeholder="1–52"
+                        className={`w-24 font-mono text-sm font-bold px-3 py-2 rounded-lg border bg-white dark:bg-slate-800 text-slate-900 dark:text-white focus:outline-none focus:ring-2 tabular-nums ${
+                          isRowCountInvalid
+                            ? 'border-rose-400 dark:border-rose-600 focus:ring-rose-500'
+                            : 'border-slate-300 dark:border-slate-700 focus:ring-blue-500'
+                        }`}
                       />
                       <span className="text-xs font-mono text-slate-500 dark:text-slate-400">
-                        {activeRackPreview.rowLetters[0]} s/d {activeRackPreview.rowLetters[activeRackPreview.rowLetters.length - 1]}
+                        {activeRackPreview.rowLetters.length > 0
+                          ? `${activeRackPreview.rowLetters[0]} s/d ${activeRackPreview.rowLetters[activeRackPreview.rowLetters.length - 1]}`
+                          : '1–52'}
                       </span>
                     </div>
                   </div>
@@ -456,7 +567,7 @@ export const Sja3RackSettingsModal: React.FC<Sja3RackSettingsModalProps> = ({
                     </label>
                     <input
                       type="text"
-                      value={activeRack.keterangan || ''}
+                      value={activeRack.keterangan}
                       onChange={(e) =>
                         updateActiveRack((r) => ({ ...r, keterangan: e.target.value }))
                       }
@@ -471,10 +582,10 @@ export const Sja3RackSettingsModal: React.FC<Sja3RackSettingsModalProps> = ({
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div>
                       <h4 className="text-xs font-bold uppercase tracking-wider text-slate-700 dark:text-slate-300">
-                        Pengaturan Tingkatan &amp; Ketinggian — Rak {activeRack.code}
+                        Pengaturan Tingkatan — Rak {activeRack.code || '?'}
                       </h4>
                       <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                        Atur ketinggian dan kapasitas maksimal pallet untuk setiap tingkatan.
+                        Atur jumlah tingkatan dan kapasitas maksimal pallet untuk setiap tingkatan.
                       </p>
                     </div>
                     <div className="flex flex-wrap items-center gap-1.5">
@@ -501,76 +612,63 @@ export const Sja3RackSettingsModal: React.FC<Sja3RackSettingsModalProps> = ({
                     <table className="w-full text-left border-collapse text-xs">
                       <thead className="bg-slate-50 dark:bg-slate-800/70 text-slate-600 dark:text-slate-400 font-semibold border-b border-slate-200 dark:border-slate-800">
                         <tr>
-                          <th className="py-2 px-3 w-28">Tingkatan</th>
-                          <th className="py-2 px-3">Ketinggian (Tinggi Rak)</th>
-                          <th className="py-2 px-3 w-40">Maks. Pallet / Baris</th>
-                          <th className="py-2 px-3 w-28 text-right">Contoh Kode</th>
-                          <th className="py-2 px-3 w-12 text-center">Hapus</th>
+                          <th className="py-2 px-3">Tingkatan</th>
+                          <th className="py-2 px-3 w-48">Maks. Pallet / Baris</th>
+                          <th className="py-2 px-3 w-32 text-right">Contoh Kode</th>
+                          <th className="py-2 px-3 w-16 text-center">Hapus</th>
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                        {activeRack.levels.map((lv, lvIdx) => (
-                          <tr key={`${activeRack.code}-lv-${lv.level}`} className="bg-white dark:bg-slate-900">
-                            <td className="py-2 px-3 font-mono font-bold text-slate-800 dark:text-slate-200">
-                              Tingkat {lv.level}
-                            </td>
-                            <td className="py-2 px-3">
-                              <div className="relative flex items-center">
-                                <Ruler className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 pointer-events-none" />
-                                <input
-                                  type="text"
-                                  value={lv.heightLabel || ''}
-                                  onChange={(e) =>
-                                    handleUpdateLevel(lvIdx, { heightLabel: e.target.value })
-                                  }
-                                  placeholder="cth: 1.8 m / 180 cm"
-                                  className="w-full pl-8 pr-2.5 py-1.5 rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-blue-500"
-                                />
-                              </div>
-                            </td>
-                            <td className="py-2 px-3">
-                              <div className="flex items-center gap-1.5">
-                                <input
-                                  type="number"
-                                  min={1}
-                                  max={100}
-                                  value={lv.maxPallets}
-                                  onChange={(e) => {
-                                    const num = parseInt(e.target.value, 10);
-                                    handleUpdateLevel(lvIdx, {
-                                      maxPallets: Number.isFinite(num)
-                                        ? Math.max(1, Math.min(100, num))
-                                        : 1
-                                    });
-                                  }}
-                                  className="w-20 font-mono font-bold px-2.5 py-1.5 rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-blue-500 tabular-nums"
-                                />
-                                <span className="text-[11px] text-slate-500">pallet</span>
-                              </div>
-                            </td>
-                            <td className="py-2 px-3 text-right font-mono text-[11px] text-blue-700 dark:text-blue-400 font-semibold">
-                              {activeRack.code}.{lv.level}a
-                            </td>
-                            <td className="py-2 px-3 text-center">
-                              <button
-                                type="button"
-                                disabled={activeRack.levels.length <= 1}
-                                onClick={() => handleRemoveLevel(lvIdx)}
-                                className="p-1 rounded text-slate-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/40 disabled:opacity-30 cursor-pointer disabled:cursor-not-allowed"
-                                title={`Hapus Tingkat ${lv.level}`}
-                              >
-                                <Trash2 className="w-3.5 h-3.5" />
-                              </button>
-                            </td>
-                          </tr>
-                        ))}
+                        {activeRack.levels.map((lv, lvIdx) => {
+                          const isCapInvalid = parsePositiveInt(lv.maxPallets, 100) === null;
+                          return (
+                            <tr key={`lv-${lv.level}`} className="bg-white dark:bg-slate-900">
+                              <td className="py-2 px-3 font-mono font-bold text-slate-800 dark:text-slate-200">
+                                Tingkat {lv.level}
+                              </td>
+                              <td className="py-2 px-3">
+                                <div className="flex items-center gap-1.5">
+                                  <input
+                                    type="text"
+                                    inputMode="numeric"
+                                    value={lv.maxPallets}
+                                    onChange={(e) =>
+                                      handleLevelMaxPalletsChange(lvIdx, e.target.value)
+                                    }
+                                    placeholder="1–100"
+                                    className={`w-24 font-mono font-bold px-2.5 py-1.5 rounded-md border bg-white dark:bg-slate-800 text-xs text-slate-900 dark:text-white focus:outline-none focus:ring-2 tabular-nums ${
+                                      isCapInvalid
+                                        ? 'border-rose-400 dark:border-rose-600 focus:ring-rose-500'
+                                        : 'border-slate-300 dark:border-slate-700 focus:ring-blue-500'
+                                    }`}
+                                  />
+                                  <span className="text-[11px] text-slate-500">pallet</span>
+                                </div>
+                              </td>
+                              <td className="py-2 px-3 text-right font-mono text-[11px] text-blue-700 dark:text-blue-400 font-semibold">
+                                {activeRack.code || '?'}.{lv.level}a
+                              </td>
+                              <td className="py-2 px-3 text-center">
+                                <button
+                                  type="button"
+                                  disabled={activeRack.levels.length <= 1}
+                                  onClick={() => handleRemoveLevel(lvIdx)}
+                                  className="p-1 rounded text-slate-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/40 disabled:opacity-30 cursor-pointer disabled:cursor-not-allowed"
+                                  title={`Hapus Tingkat ${lv.level}`}
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                </button>
+                              </td>
+                            </tr>
+                          );
+                        })}
                       </tbody>
                     </table>
                   </div>
 
                   <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
                     <span className="text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
-                      Kapasitas total Rak {activeRack.code}: <strong className="text-slate-800 dark:text-slate-200">{activeRackPreview.capacity}</strong> pallet ({activeRackPreview.slotCodes.length} lokasi)
+                      Kapasitas total Rak {activeRack.code || '?'}: <strong className="text-slate-800 dark:text-slate-200">{activeRackPreview.capacity}</strong> pallet ({activeRackPreview.slotCodes.length} lokasi)
                     </span>
                     <button
                       type="button"
@@ -578,24 +676,25 @@ export const Sja3RackSettingsModal: React.FC<Sja3RackSettingsModalProps> = ({
                       className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-blue-600 dark:text-blue-400 hover:underline cursor-pointer"
                     >
                       <Copy className="w-3.5 h-3.5" />
-                      <span>Terapkan jumlah tingkat, tinggi &amp; baris ini ke semua rak</span>
+                      <span>Terapkan jumlah tingkat &amp; baris ini ke semua rak</span>
                     </button>
                   </div>
                 </div>
 
-                {/* Live Location Code Preview */}
+                {/* Live Location Code Preview (All Codes) */}
                 <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-800 space-y-1.5">
-                  <div className="text-[11px] font-semibold text-slate-600 dark:text-slate-400">
-                    Urutan Kode Lokasi Rak {activeRack.code} ({activeRackPreview.slotCodes.length} lokasi):
+                  <div className="text-[11px] font-semibold text-slate-600 dark:text-slate-400 tabular-nums">
+                    Urutan Kode Lokasi Rak {activeRack.code || '?'} ({activeRackPreview.slotCodes.length} lokasi):
                   </div>
-                  <div className="font-mono text-[11px] text-slate-800 dark:text-slate-200 leading-relaxed break-words">
-                    {activeRackPreview.slotCodes.slice(0, 24).join(', ')}
-                    {activeRackPreview.slotCodes.length > 24 && (
-                      <span className="text-slate-500">
-                        , &hellip;, {activeRackPreview.slotCodes.slice(-4).join(', ')}
-                      </span>
-                    )}
-                  </div>
+                  {activeRackPreview.slotCodes.length > 0 ? (
+                    <div className="max-h-40 overflow-y-auto pr-1 font-mono text-[11px] text-slate-800 dark:text-slate-200 leading-relaxed break-words">
+                      {activeRackPreview.slotCodes.join(', ')}
+                    </div>
+                  ) : (
+                    <div className="text-[11px] text-rose-600 dark:text-rose-400">
+                      Isi jumlah baris (angka 1–52) untuk menampilkan urutan kode lokasi.
+                    </div>
+                  )}
                 </div>
               </>
             )}

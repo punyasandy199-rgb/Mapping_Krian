@@ -31,8 +31,7 @@ import {
   AlertTriangle,
   CheckSquare,
   Square,
-  Settings2,
-  Ruler
+  Settings2
 } from 'lucide-react';
 
 interface WarehouseBinViewerProps {
@@ -67,7 +66,6 @@ export const WarehouseBinViewer: React.FC<WarehouseBinViewerProps> = ({
     rackCode: string;
     level: number;
     rowLetter: string;
-    heightLabel?: string;
     maxCap: number;
     rect: DOMRect;
   } | null>(null);
@@ -805,16 +803,9 @@ export const WarehouseBinViewer: React.FC<WarehouseBinViewerProps> = ({
                               /{lv.maxPallets}
                             </span>
                           </div>
-                          {lv.heightLabel ? (
-                            <div className="flex items-center gap-1 text-[10px] text-slate-500 dark:text-slate-400 mt-1 tabular-nums truncate">
-                              <Ruler className="w-3 h-3 shrink-0 text-slate-400" />
-                              <span className="truncate">{lv.heightLabel}</span>
-                            </div>
-                          ) : (
-                            <div className="text-[10px] text-slate-400 mt-1 tabular-nums">
-                              Maks {lv.maxPallets} plt
-                            </div>
-                          )}
+                          <div className="text-[10px] text-slate-400 mt-1 tabular-nums">
+                            Maks {lv.maxPallets} plt
+                          </div>
                         </div>
 
                         {/* Rack Steel Bay Frame for this Tier */}
@@ -857,7 +848,6 @@ export const WarehouseBinViewer: React.FC<WarehouseBinViewerProps> = ({
                                       rackCode: activeRackDef.code,
                                       level: lv.level,
                                       rowLetter,
-                                      heightLabel: lv.heightLabel,
                                       maxCap,
                                       rect: e.currentTarget.getBoundingClientRect()
                                     });
@@ -1472,7 +1462,6 @@ export const WarehouseBinViewer: React.FC<WarehouseBinViewerProps> = ({
                 <div className="text-[11px] text-slate-600 dark:text-slate-300 mt-0.5 tabular-nums">
                   Rak {hoveredRackSlot.rackCode} &middot; Tingkat {hoveredRackSlot.level} &middot; Baris{' '}
                   {hoveredRackSlot.rowLetter}
-                  {hoveredRackSlot.heightLabel ? ` · Tinggi ${hoveredRackSlot.heightLabel}` : ''}
                 </div>
               </div>
               <div className="text-right shrink-0 tabular-nums">

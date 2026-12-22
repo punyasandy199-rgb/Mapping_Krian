@@ -750,8 +750,7 @@ export const PalletInputForm: React.FC<PalletInputFormProps> = ({
                               : 'bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300 border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800'
                           }`}
                         >
-                          Lv {lv.level}
-                          {lv.heightLabel ? ` (${lv.heightLabel})` : ''} · {used}/{cap}
+                          Lv {lv.level} · {used}/{cap}
                         </button>
                       );
                     })}

@@ -3537,7 +3537,7 @@ export default function App() {
     bin_map: {
       title: denahWarehouseLabel,
       subtitle: isActiveRackMode
-        ? `Visualisasi struktur Rak ${activeRackLabel} dengan pengaturan tingkat, ketinggian, dan kapasitas real-time`
+        ? `Visualisasi struktur Rak ${activeRackLabel} dengan pengaturan tingkat, baris, dan kapasitas real-time`
         : `Visualisasi tata letak rak ${activeRackConfig.leftPrefix} dan ${activeRackConfig.rightPrefix} dengan status isi real-time`
     },
     notes_check: {
@@ -4060,9 +4060,11 @@ export default function App() {
                 >
                   {tabTitles[activeTab]?.title || 'PalletTrack'}
                 </h1>
-                <span className="text-xs font-semibold text-slate-500 dark:text-slate-400">
-                  &middot; {activeWarehouse.locationGroup} &middot; {activeWarehouse.namaGudang}
-                </span>
+                {activeTab !== 'surat_jalan' && activeTab !== 'google_sheets' && (
+                  <span className="text-xs font-semibold text-slate-500 dark:text-slate-400">
+                    &middot; {activeWarehouse.locationGroup} &middot; {activeWarehouse.namaGudang}
+                  </span>
+                )}
               </div>
               <p className="text-xs text-slate-500 mt-0.5">
                 {tabTitles[activeTab]?.subtitle}
@@ -4070,78 +4072,80 @@ export default function App() {
             </div>
           </div>
 
-          {/* Pilihan Gudang Langsung di Bagian Atas (Gudang 05, Gudang 06, dan seterusnya) */}
-          <div className="max-w-7xl mx-auto pt-2 border-t border-slate-200/80 dark:border-slate-800/80 flex flex-wrap items-center justify-between gap-2">
-            <div className="flex flex-wrap items-center gap-1.5">
-              <span className="inline-flex items-center gap-1.5 text-[11px] font-bold text-slate-600 dark:text-slate-300 mr-1 whitespace-nowrap">
-                <Building2 className="w-3.5 h-3.5 text-blue-600 dark:text-cyan-400" />
-                <span>Pilihan Gudang ({activeWarehouse.locationGroup}):</span>
-              </span>
+          {/* Pilihan Gudang Langsung di Bagian Atas (disembunyikan pada Surat Jalan & Google Sheets) */}
+          {activeTab !== 'surat_jalan' && activeTab !== 'google_sheets' && (
+            <div className="max-w-7xl mx-auto pt-2 border-t border-slate-200/80 dark:border-slate-800/80 flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="inline-flex items-center gap-1.5 text-[11px] font-bold text-slate-600 dark:text-slate-300 mr-1 whitespace-nowrap">
+                  <Building2 className="w-3.5 h-3.5 text-blue-600 dark:text-cyan-400" />
+                  <span>Pilihan Gudang ({activeWarehouse.locationGroup}):</span>
+                </span>
 
-              <div className="flex flex-wrap items-center gap-1.5 p-1 rounded-xl bg-slate-100 dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
-                {locationGroupWarehouses.map((wh) => {
-                  const cfg = getWarehouseRackSlots(wh);
-                  const isCurrent = wh.id === activeWarehouse.id;
-                  const isMaintenance = wh.status !== 'ACTIVE';
-                  const activePalletCount = records.filter((r) => {
-                    if (r.status === 'OUT' || isPalletPendingBinPlot(r)) return false;
-                    const prefix = (r.lokasiBin || '').trim().toUpperCase().split('.')[0];
-                    return prefix === cfg.leftPrefix || prefix === cfg.rightPrefix;
-                  }).length;
+                <div className="flex flex-wrap items-center gap-1.5 p-1 rounded-xl bg-slate-100 dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
+                  {locationGroupWarehouses.map((wh) => {
+                    const cfg = getWarehouseRackSlots(wh);
+                    const isCurrent = wh.id === activeWarehouse.id;
+                    const isMaintenance = wh.status !== 'ACTIVE';
+                    const activePalletCount = records.filter((r) => {
+                      if (r.status === 'OUT' || isPalletPendingBinPlot(r)) return false;
+                      const prefix = (r.lokasiBin || '').trim().toUpperCase().split('.')[0];
+                      return prefix === cfg.leftPrefix || prefix === cfg.rightPrefix;
+                    }).length;
 
-                  return (
-                    <button
-                      key={wh.id}
-                      type="button"
-                      onClick={() => {
-                        if (isMaintenance) {
-                          openMasterModal('gudang');
-                          return;
+                    return (
+                      <button
+                        key={wh.id}
+                        type="button"
+                        onClick={() => {
+                          if (isMaintenance) {
+                            openMasterModal('gudang');
+                            return;
+                          }
+                          setActiveWarehouseId(wh.id);
+                        }}
+                        title={
+                          isMaintenance
+                            ? `${wh.namaGudang} berstatus Under Maintenance — klik untuk kelola di Master Gudang`
+                            : `Pindah ke ${wh.namaGudang} (Rak ${cfg.leftPrefix} & ${cfg.rightPrefix})`
                         }
-                        setActiveWarehouseId(wh.id);
-                      }}
-                      title={
-                        isMaintenance
-                          ? `${wh.namaGudang} berstatus Under Maintenance — klik untuk kelola di Master Gudang`
-                          : `Pindah ke ${wh.namaGudang} (Rak ${cfg.leftPrefix} & ${cfg.rightPrefix})`
-                      }
-                      className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold transition-all whitespace-nowrap shrink-0 cursor-pointer ${
-                        isCurrent
-                          ? 'bg-blue-600 text-white shadow-xs'
-                          : isMaintenance
-                          ? 'bg-amber-50/70 dark:bg-amber-950/30 text-amber-700 dark:text-amber-300 hover:bg-amber-100'
-                          : 'bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-blue-50 dark:hover:bg-slate-700 border border-slate-200/80 dark:border-slate-700'
-                      }`}
-                    >
-                      <span>{wh.namaGudang}</span>
-                      <span
-                        className={`text-[10px] font-mono tabular-nums ${
+                        className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold transition-all whitespace-nowrap shrink-0 cursor-pointer ${
                           isCurrent
-                            ? 'text-blue-100'
+                            ? 'bg-blue-600 text-white shadow-xs'
                             : isMaintenance
-                            ? 'text-amber-600 dark:text-amber-400'
-                            : 'text-slate-400 dark:text-slate-400'
+                            ? 'bg-amber-50/70 dark:bg-amber-950/30 text-amber-700 dark:text-amber-300 hover:bg-amber-100'
+                            : 'bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-blue-50 dark:hover:bg-slate-700 border border-slate-200/80 dark:border-slate-700'
                         }`}
                       >
-                        {isMaintenance
-                          ? 'Maintenance'
-                          : `${cfg.leftPrefix}/${cfg.rightPrefix} · ${activePalletCount}`}
-                      </span>
-                    </button>
-                  );
-                })}
+                        <span>{wh.namaGudang}</span>
+                        <span
+                          className={`text-[10px] font-mono tabular-nums ${
+                            isCurrent
+                              ? 'text-blue-100'
+                              : isMaintenance
+                              ? 'text-amber-600 dark:text-amber-400'
+                              : 'text-slate-400 dark:text-slate-400'
+                          }`}
+                        >
+                          {isMaintenance
+                            ? 'Maintenance'
+                            : `${cfg.leftPrefix}/${cfg.rightPrefix} · ${activePalletCount}`}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
               </div>
-            </div>
 
-            <button
-              type="button"
-              onClick={() => openMasterModal('gudang')}
-              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-[11px] font-semibold bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-              title="Tambah atau atur gudang baru di Master Gudang"
-            >
-              <span>+ Tambah / Atur Gudang</span>
-            </button>
-          </div>
+              <button
+                type="button"
+                onClick={() => openMasterModal('gudang')}
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-[11px] font-semibold bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                title="Tambah atau atur gudang baru di Master Gudang"
+              >
+                <span>+ Tambah / Atur Gudang</span>
+              </button>
+            </div>
+          )}
         </header>
 
         {/* Main Workspace Body */}

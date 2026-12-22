@@ -536,9 +536,7 @@ export const BinDetailModal: React.FC<BinDetailModalProps> = ({
               </div>
               <p className="text-xs text-slate-500 mt-0.5">
                 {rackSlotMeta
-                  ? `Rak ${rackSlotMeta.rack.code} · Tingkat ${rackSlotMeta.level.level} · Baris ${rackSlotMeta.rowLetter}${
-                      rackSlotMeta.level.heightLabel ? ` · Tinggi ${rackSlotMeta.level.heightLabel}` : ''
-                    } · Maks ${rackSlotMeta.level.maxPallets} Pallet`
+                  ? `Rak ${rackSlotMeta.rack.code} · Tingkat ${rackSlotMeta.level.level} · Baris ${rackSlotMeta.rowLetter} · Maks ${rackSlotMeta.level.maxPallets} Pallet`
                   : 'Daftar seluruh pallet dan barang yang tersimpan di lokasi rak ini'}
               </p>
             </div>
