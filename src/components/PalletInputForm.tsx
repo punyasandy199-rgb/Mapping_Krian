@@ -18,7 +18,12 @@ import {
   formatSubBinCode,
   isBinSecondFloorEnabled,
   matchesBinCode,
-  expandBinOptionsForWarehouse
+  expandBinOptionsForWarehouse,
+  isRackModeWarehouse,
+  getRackDefinitionsForWarehouse,
+  getRackRowLetters,
+  getRackSlotCodes,
+  sanitizeBinInputValue
 } from '../types/warehouse';
 import { calculateBatchBoxCount } from '../utils/batchCalculator';
 import { QrCodeRenderer } from './QrCodeRenderer';
@@ -90,14 +95,23 @@ export const PalletInputForm: React.FC<PalletInputFormProps> = ({
   onOpenBinDetail,
   onSubmit
 }) => {
+  const isRackMode = isRackModeWarehouse(activeWarehouse);
+  const rackDefinitions = useMemo(
+    () => (isRackMode ? getRackDefinitionsForWarehouse(activeWarehouse) : []),
+    [isRackMode, activeWarehouse]
+  );
   const rackConfig = useMemo(() => getWarehouseRackSlots(activeWarehouse), [activeWarehouse]);
   const warehouseTitle = activeWarehouse?.namaGudang || 'Gudang 05';
   const defaultBinCode = useMemo(() => {
+    if (isRackMode && rackDefinitions.length > 0) {
+      const firstRackSlots = getRackSlotCodes(rackDefinitions[0]);
+      return firstRackSlots[0] || `${rackDefinitions[0].code}.1a`;
+    }
     const first = `${rackConfig.leftPrefix}.01`;
     return isBinSecondFloorEnabled(first, activeWarehouse) ? formatSubBinCode(first, 'a') : first;
-  }, [rackConfig.leftPrefix, activeWarehouse]);
+  }, [isRackMode, rackDefinitions, rackConfig.leftPrefix, activeWarehouse]);
 
-  // Lokasi Bin diisi 1x saja di bagian atas (sesuai gudang aktif, mis. 5A.1 / 5A.01a / 6A.1)
+  // Lokasi Bin/Rak diisi 1x saja di bagian atas
   const [lokasiBin, setLokasiBin] = useState(defaultBinCode);
 
   useEffect(() => {
@@ -121,11 +135,50 @@ export const PalletInputForm: React.FC<PalletInputFormProps> = ({
 
   const selectedBinNormalized = normalizeBinCode(lokasiBin);
   const selectedBinUpper = selectedBinNormalized.toUpperCase();
+  const selectedParsedBin = parseBinCode(selectedBinNormalized);
   const selectedBaseBin = getBaseBinCode(selectedBinNormalized);
-  const isSecondFloorActiveForBin = isBinSecondFloorEnabled(selectedBaseBin, activeWarehouse);
+  const isSecondFloorActiveForBin =
+    !isRackMode && isBinSecondFloorEnabled(selectedBaseBin, activeWarehouse);
   const subBinA = formatSubBinCode(selectedBaseBin, 'a');
   const subBinB = formatSubBinCode(selectedBaseBin, 'b');
-  const selectedBinFloor = parseBinCode(selectedBinNormalized).floor;
+  const selectedBinFloor = selectedParsedBin.floor;
+
+  const activeSelectedRackDef = useMemo(() => {
+    if (!isRackMode || rackDefinitions.length === 0) return null;
+    if (selectedParsedBin.isRackSlot && selectedParsedBin.rackCode) {
+      return (
+        rackDefinitions.find(
+          (r) => r.code.toUpperCase() === selectedParsedBin.rackCode!.toUpperCase()
+        ) || rackDefinitions[0]
+      );
+    }
+    return rackDefinitions[0];
+  }, [isRackMode, rackDefinitions, selectedParsedBin.isRackSlot, selectedParsedBin.rackCode]);
+
+  const activeSelectedRowLetter = useMemo(() => {
+    if (!activeSelectedRackDef) return 'a';
+    const rows = getRackRowLetters(activeSelectedRackDef.rowCount);
+    if (
+      selectedParsedBin.isRackSlot &&
+      selectedParsedBin.rackRow &&
+      rows.includes(selectedParsedBin.rackRow)
+    ) {
+      return selectedParsedBin.rackRow;
+    }
+    return rows[0] || 'a';
+  }, [activeSelectedRackDef, selectedParsedBin.isRackSlot, selectedParsedBin.rackRow]);
+
+  const activeSelectedLevelNum = useMemo(() => {
+    if (!activeSelectedRackDef) return 1;
+    if (
+      selectedParsedBin.isRackSlot &&
+      selectedParsedBin.rackLevel &&
+      activeSelectedRackDef.levels.some((l) => l.level === selectedParsedBin.rackLevel)
+    ) {
+      return selectedParsedBin.rackLevel;
+    }
+    return activeSelectedRackDef.levels[0]?.level || 1;
+  }, [activeSelectedRackDef, selectedParsedBin.isRackSlot, selectedParsedBin.rackLevel]);
 
   const usedInSelectedBin =
     binUniqueCountMap.get(selectedBinUpper) ??
@@ -520,7 +573,8 @@ export const PalletInputForm: React.FC<PalletInputFormProps> = ({
             <div className="md:col-span-8 space-y-3">
               <div>
                 <label className="block text-xs font-bold text-slate-800 dark:text-slate-200 mb-1">
-                  Lokasi Bin Penyimpanan <span className="text-red-500">*</span>
+                  {isRackMode ? 'Lokasi Rak Penyimpanan' : 'Lokasi Bin Penyimpanan'}{' '}
+                  <span className="text-red-500">*</span>
                 </label>
                 <div className="flex flex-wrap items-center gap-2">
                   <input
@@ -528,9 +582,7 @@ export const PalletInputForm: React.FC<PalletInputFormProps> = ({
                     required
                     value={lokasiBin}
                     onChange={(e) => {
-                      const formatted = e.target.value
-                        .toUpperCase()
-                        .replace(/(\.\d+)([AB])$/, (_, num, fl) => `${num}${fl.toLowerCase()}`);
+                      const formatted = sanitizeBinInputValue(e.target.value, isRackMode);
                       setLokasiBin(formatted);
                       if (errors['lokasiBin']) {
                         setErrors((prev) => {
@@ -545,7 +597,11 @@ export const PalletInputForm: React.FC<PalletInputFormProps> = ({
                         setLokasiBin(normalizeBinCode(lokasiBin));
                       }
                     }}
-                    placeholder={`Contoh: ${rackConfig.leftPrefix}.01, ${rackConfig.rightPrefix}.01`}
+                    placeholder={
+                      isRackMode
+                        ? 'Contoh: A.1a, A.2b, R.4j'
+                        : `Contoh: ${rackConfig.leftPrefix}.01, ${rackConfig.rightPrefix}.01`
+                    }
                     className={`max-w-xs w-full text-base font-mono font-extrabold text-blue-700 dark:text-blue-300 bg-white dark:bg-slate-900 border rounded-lg px-3.5 py-2 focus:outline-none focus:ring-2 focus:ring-blue-500 ${
                       errors['lokasiBin']
                         ? 'border-red-500'
@@ -612,109 +668,225 @@ export const PalletInputForm: React.FC<PalletInputFormProps> = ({
               </div>
 
               {/* Quick Select Buttons */}
-              <div className="space-y-2 pt-1">
-                {/* Sisi Kiri */}
-                <div className="flex flex-wrap items-center gap-1.5 text-xs">
-                  <span className="text-[10px] font-bold text-blue-700 dark:text-blue-300 bg-blue-100 dark:bg-blue-950 px-2 py-0.5 rounded">
-                    Kiri ({rackConfig.leftPrefix}.01–{rackConfig.leftPrefix}.{String(rackConfig.leftCount).padStart(2, '0')} · Maks {rackConfig.leftMaxPalletsPerBin}):
-                  </span>
-                  {rackConfig.slotsA.slice(0, 8).map((code) => {
-                    const hasLt2 = isBinSecondFloorEnabled(code, activeWarehouse);
-                    const isSelected = selectedBaseBin === code;
-                    return (
-                      <button
-                        key={code}
-                        type="button"
-                        onClick={() => selectBinRespectingSecondFloor(code)}
-                        className={`px-2 py-0.5 rounded text-xs font-mono transition-colors cursor-pointer ${
-                          isSelected
-                            ? 'bg-blue-600 text-white font-bold shadow-xs'
-                            : 'bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300 border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800'
-                        }`}
-                      >
-                        {code}
-                        {hasLt2 ? ' (a/b)' : ''}
-                      </button>
-                    );
-                  })}
-                  <select
-                    value={
-                      selectedBinNormalized.toUpperCase().startsWith(`${rackConfig.leftPrefix}.`)
-                        ? selectedBinNormalized
-                        : ''
-                    }
-                    onChange={(e) => {
-                      if (e.target.value) setLokasiBin(e.target.value);
-                    }}
-                    className="text-xs font-mono bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded px-2 py-0.5 text-slate-700 dark:text-slate-300 focus:outline-none"
-                  >
-                    <option value="">Pilih {rackConfig.leftPrefix} (1-{rackConfig.leftCount})...</option>
-                    {leftDropdownOptions.map((code) => {
-                      const used = binUniqueCountMap.get(code.toUpperCase()) || 0;
-                      const cap = getBinMaxCapacity(code, activeWarehouse);
-                      const fl = parseBinCode(code).floor;
+              {isRackMode && activeSelectedRackDef ? (
+                <div className="space-y-2.5 pt-1">
+                  {/* Step 1: Pilih Rak */}
+                  <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                    <span className="text-[11px] font-bold text-slate-600 dark:text-slate-400 w-14 shrink-0">
+                      Rak:
+                    </span>
+                    {rackDefinitions.map((rack) => {
+                      const isSel = rack.code === activeSelectedRackDef.code;
+                      const rows = getRackRowLetters(rack.rowCount);
+                      const targetRow = rows.includes(activeSelectedRowLetter)
+                        ? activeSelectedRowLetter
+                        : rows[0] || 'a';
+                      const targetLv = rack.levels.some((l) => l.level === activeSelectedLevelNum)
+                        ? activeSelectedLevelNum
+                        : rack.levels[0]?.level || 1;
                       return (
-                        <option key={code} value={code}>
-                          Bin {code}
-                          {fl === 'a' ? ' [Lt 1]' : fl === 'b' ? ' [Lt 2]' : ''} ({used}/{cap}
-                          {used >= cap ? ' PENUH' : ''})
-                        </option>
+                        <button
+                          key={rack.code}
+                          type="button"
+                          onClick={() => setLokasiBin(`${rack.code}.${targetLv}${targetRow}`)}
+                          className={`px-2.5 py-1 rounded-md text-xs font-mono transition-colors cursor-pointer ${
+                            isSel
+                              ? 'bg-blue-600 text-white font-bold shadow-xs'
+                              : 'bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300 border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800'
+                          }`}
+                        >
+                          {rack.code}
+                        </button>
                       );
                     })}
-                  </select>
-                </div>
+                  </div>
 
-                {/* Sisi Kanan */}
-                <div className="flex flex-wrap items-center gap-1.5 text-xs">
-                  <span className="text-[10px] font-bold text-slate-800 dark:text-slate-200 bg-slate-200 dark:bg-slate-800 px-2 py-0.5 rounded">
-                    Kanan ({rackConfig.rightPrefix} - {rackConfig.primaryCount} Utama · Maks {rackConfig.rightMaxPalletsPerBin}):
-                  </span>
-                  {rackConfig.slotsBPrimary.map((code) => {
-                    const hasLt2 = isBinSecondFloorEnabled(code, activeWarehouse);
-                    const isSelected = selectedBaseBin === code;
-                    return (
-                      <button
-                        key={code}
-                        type="button"
-                        onClick={() => selectBinRespectingSecondFloor(code)}
-                        className={`px-2 py-0.5 rounded text-xs font-mono transition-colors cursor-pointer ${
-                          isSelected
-                            ? 'bg-slate-900 text-white font-bold shadow-xs'
-                            : 'bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300 border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800'
-                        }`}
-                      >
-                        {code}
-                        {hasLt2 ? ' (a/b)' : ''}
-                      </button>
-                    );
-                  })}
-                  <select
-                    value={
-                      selectedBinNormalized.toUpperCase().startsWith(`${rackConfig.rightPrefix}.`)
-                        ? selectedBinNormalized
-                        : ''
-                    }
-                    onChange={(e) => {
-                      if (e.target.value) setLokasiBin(e.target.value);
-                    }}
-                    className="text-xs font-mono bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded px-2 py-0.5 text-slate-700 dark:text-slate-300 focus:outline-none"
-                  >
-                    <option value="">Pilih {rackConfig.rightPrefix} (1-{rackConfig.rightCount})...</option>
-                    {rightDropdownOptions.map((code) => {
-                      const used = binUniqueCountMap.get(code.toUpperCase()) || 0;
-                      const cap = getBinMaxCapacity(code, activeWarehouse);
-                      const fl = parseBinCode(code).floor;
+                  {/* Step 2: Pilih Baris (a..j) */}
+                  <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                    <span className="text-[11px] font-bold text-slate-600 dark:text-slate-400 w-14 shrink-0">
+                      Baris:
+                    </span>
+                    {getRackRowLetters(activeSelectedRackDef.rowCount).map((rowLetter) => {
+                      const isSel = rowLetter === activeSelectedRowLetter;
                       return (
-                        <option key={code} value={code}>
-                          Bin {code}
-                          {fl === 'a' ? ' [Lt 1]' : fl === 'b' ? ' [Lt 2]' : ''} ({used}/{cap}
-                          {used >= cap ? ' PENUH' : ''})
-                        </option>
+                        <button
+                          key={rowLetter}
+                          type="button"
+                          onClick={() =>
+                            setLokasiBin(
+                              `${activeSelectedRackDef.code}.${activeSelectedLevelNum}${rowLetter}`
+                            )
+                          }
+                          className={`w-7 h-7 rounded-md text-xs font-mono transition-colors cursor-pointer ${
+                            isSel
+                              ? 'bg-slate-900 dark:bg-white text-white dark:text-slate-900 font-bold'
+                              : 'bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300 border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800'
+                          }`}
+                        >
+                          {rowLetter}
+                        </button>
                       );
                     })}
-                  </select>
+                  </div>
+
+                  {/* Step 3: Pilih Tingkat + Full Dropdown */}
+                  <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                    <span className="text-[11px] font-bold text-slate-600 dark:text-slate-400 w-14 shrink-0">
+                      Tingkat:
+                    </span>
+                    {activeSelectedRackDef.levels.map((lv) => {
+                      const code = `${activeSelectedRackDef.code}.${lv.level}${activeSelectedRowLetter}`;
+                      const used = binUniqueCountMap.get(code.toUpperCase()) || 0;
+                      const cap = getBinMaxCapacity(code, activeWarehouse);
+                      const isSel = lv.level === activeSelectedLevelNum;
+                      return (
+                        <button
+                          key={lv.level}
+                          type="button"
+                          onClick={() => setLokasiBin(code)}
+                          className={`px-2.5 py-1 rounded-md text-xs font-mono transition-colors cursor-pointer tabular-nums ${
+                            isSel
+                              ? 'bg-emerald-600 text-white font-bold shadow-xs'
+                              : 'bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300 border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800'
+                          }`}
+                        >
+                          Lv {lv.level}
+                          {lv.heightLabel ? ` (${lv.heightLabel})` : ''} · {used}/{cap}
+                        </button>
+                      );
+                    })}
+                    <select
+                      value={selectedBinNormalized}
+                      onChange={(e) => {
+                        if (e.target.value) setLokasiBin(e.target.value);
+                      }}
+                      className="text-xs font-mono bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-md px-2 py-1 text-slate-700 dark:text-slate-300 focus:outline-none"
+                    >
+                      <option value="">Daftar semua lokasi Rak...</option>
+                      {rackDefinitions.map((rack) => (
+                        <optgroup
+                          key={`in-grp-${rack.code}`}
+                          label={`Rak ${rack.code} (${rack.levels.length} tingkat × ${rack.rowCount} baris)`}
+                        >
+                          {getRackSlotCodes(rack).map((code) => {
+                            const used = binUniqueCountMap.get(code.toUpperCase()) || 0;
+                            const cap = getBinMaxCapacity(code, activeWarehouse);
+                            return (
+                              <option key={code} value={code}>
+                                {code} ({used}/{cap}{used >= cap ? ' PENUH' : ''})
+                              </option>
+                            );
+                          })}
+                        </optgroup>
+                      ))}
+                    </select>
+                  </div>
                 </div>
-              </div>
+              ) : (
+                <div className="space-y-2 pt-1">
+                  {/* Sisi Kiri */}
+                  <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                    <span className="text-[10px] font-bold text-blue-700 dark:text-blue-300 bg-blue-100 dark:bg-blue-950 px-2 py-0.5 rounded">
+                      Kiri ({rackConfig.leftPrefix}.01–{rackConfig.leftPrefix}.{String(rackConfig.leftCount).padStart(2, '0')} · Maks {rackConfig.leftMaxPalletsPerBin}):
+                    </span>
+                    {rackConfig.slotsA.slice(0, 8).map((code) => {
+                      const hasLt2 = isBinSecondFloorEnabled(code, activeWarehouse);
+                      const isSelected = selectedBaseBin === code;
+                      return (
+                        <button
+                          key={code}
+                          type="button"
+                          onClick={() => selectBinRespectingSecondFloor(code)}
+                          className={`px-2 py-0.5 rounded text-xs font-mono transition-colors cursor-pointer ${
+                            isSelected
+                              ? 'bg-blue-600 text-white font-bold shadow-xs'
+                              : 'bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300 border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800'
+                          }`}
+                        >
+                          {code}
+                          {hasLt2 ? ' (a/b)' : ''}
+                        </button>
+                      );
+                    })}
+                    <select
+                      value={
+                        selectedBinNormalized.toUpperCase().startsWith(`${rackConfig.leftPrefix}.`)
+                          ? selectedBinNormalized
+                          : ''
+                      }
+                      onChange={(e) => {
+                        if (e.target.value) setLokasiBin(e.target.value);
+                      }}
+                      className="text-xs font-mono bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded px-2 py-0.5 text-slate-700 dark:text-slate-300 focus:outline-none"
+                    >
+                      <option value="">Pilih {rackConfig.leftPrefix} (1-{rackConfig.leftCount})...</option>
+                      {leftDropdownOptions.map((code) => {
+                        const used = binUniqueCountMap.get(code.toUpperCase()) || 0;
+                        const cap = getBinMaxCapacity(code, activeWarehouse);
+                        const fl = parseBinCode(code).floor;
+                        return (
+                          <option key={code} value={code}>
+                            Bin {code}
+                            {fl === 'a' ? ' [Lt 1]' : fl === 'b' ? ' [Lt 2]' : ''} ({used}/{cap}
+                            {used >= cap ? ' PENUH' : ''})
+                          </option>
+                        );
+                      })}
+                    </select>
+                  </div>
+
+                  {/* Sisi Kanan */}
+                  <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                    <span className="text-[10px] font-bold text-slate-800 dark:text-slate-200 bg-slate-200 dark:bg-slate-800 px-2 py-0.5 rounded">
+                      Kanan ({rackConfig.rightPrefix} - {rackConfig.primaryCount} Utama · Maks {rackConfig.rightMaxPalletsPerBin}):
+                    </span>
+                    {rackConfig.slotsBPrimary.map((code) => {
+                      const hasLt2 = isBinSecondFloorEnabled(code, activeWarehouse);
+                      const isSelected = selectedBaseBin === code;
+                      return (
+                        <button
+                          key={code}
+                          type="button"
+                          onClick={() => selectBinRespectingSecondFloor(code)}
+                          className={`px-2 py-0.5 rounded text-xs font-mono transition-colors cursor-pointer ${
+                            isSelected
+                              ? 'bg-slate-900 text-white font-bold shadow-xs'
+                              : 'bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300 border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800'
+                          }`}
+                        >
+                          {code}
+                          {hasLt2 ? ' (a/b)' : ''}
+                        </button>
+                      );
+                    })}
+                    <select
+                      value={
+                        selectedBinNormalized.toUpperCase().startsWith(`${rackConfig.rightPrefix}.`)
+                          ? selectedBinNormalized
+                          : ''
+                      }
+                      onChange={(e) => {
+                        if (e.target.value) setLokasiBin(e.target.value);
+                      }}
+                      className="text-xs font-mono bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded px-2 py-0.5 text-slate-700 dark:text-slate-300 focus:outline-none"
+                    >
+                      <option value="">Pilih {rackConfig.rightPrefix} (1-{rackConfig.rightCount})...</option>
+                      {rightDropdownOptions.map((code) => {
+                        const used = binUniqueCountMap.get(code.toUpperCase()) || 0;
+                        const cap = getBinMaxCapacity(code, activeWarehouse);
+                        const fl = parseBinCode(code).floor;
+                        return (
+                          <option key={code} value={code}>
+                            Bin {code}
+                            {fl === 'a' ? ' [Lt 1]' : fl === 'b' ? ' [Lt 2]' : ''} ({used}/{cap}
+                            {used >= cap ? ' PENUH' : ''})
+                          </option>
+                        );
+                      })}
+                    </select>
+                  </div>
+                </div>
+              )}
             </div>
 
             {/* LIVE QR CODE FOR BIN GUDANG */}

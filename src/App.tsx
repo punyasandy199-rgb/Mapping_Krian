@@ -33,7 +33,9 @@ import {
   isRecordInWarehouse,
   normalizeBinCode,
   normalizePalletRecordBin,
-  matchesBinCode
+  matchesBinCode,
+  isRackModeWarehouse,
+  getRackDefinitionsForWarehouse
 } from './types/warehouse';
 import { PalletInputForm } from './components/PalletInputForm';
 import { BarcodeResultsView } from './components/BarcodeResultsView';
@@ -3510,11 +3512,19 @@ export default function App() {
     ? `Denah ${cleanWarehouseName}`
     : `Denah Gudang ${cleanWarehouseName}`;
 
+  const isActiveRackMode = isRackModeWarehouse(activeWarehouse);
+  const activeRackDefs = isActiveRackMode ? getRackDefinitionsForWarehouse(activeWarehouse) : [];
+  const activeRackLabel = activeRackDefs.length > 0
+    ? activeRackDefs.map((r) => r.code).join(', ')
+    : 'A–I, R';
+
   // Titles for current active view
   const tabTitles: Record<typeof activeTab, { title: string; subtitle: string }> = {
     input: {
       title: 'Penginputan data IC',
-      subtitle: `Entri pallet otomatis mengikuti kapasitas Bin, scan otomatis, alokasi Bin ${activeRackConfig.leftPrefix}.01 s/d ${activeRackConfig.rightPrefix}.${String(activeRackConfig.rightCount).padStart(2, '0')}`
+      subtitle: isActiveRackMode
+        ? `Entri pallet otomatis mengikuti kapasitas tingkat Rak (${activeRackLabel}), format kode Rak.TingkatBaris (contoh: A.1a)`
+        : `Entri pallet otomatis mengikuti kapasitas Bin, scan otomatis, alokasi Bin ${activeRackConfig.leftPrefix}.01 s/d ${activeRackConfig.rightPrefix}.${String(activeRackConfig.rightCount).padStart(2, '0')}`
     },
     results: {
       title: 'Hasil Barcode Pallet Terbit',
@@ -3526,7 +3536,9 @@ export default function App() {
     },
     bin_map: {
       title: denahWarehouseLabel,
-      subtitle: `Visualisasi tata letak rak ${activeRackConfig.leftPrefix} dan ${activeRackConfig.rightPrefix} dengan status isi real-time`
+      subtitle: isActiveRackMode
+        ? `Visualisasi struktur Rak ${activeRackLabel} dengan pengaturan tingkat, ketinggian, dan kapasitas real-time`
+        : `Visualisasi tata letak rak ${activeRackConfig.leftPrefix} dan ${activeRackConfig.rightPrefix} dengan status isi real-time`
     },
     notes_check: {
       title: `Tasklist Pallet Problem ${activeWarehouse.namaGudang}`,
@@ -4225,6 +4237,7 @@ export default function App() {
               }}
               onPlotPendingPallet={handlePlotPendingPallet}
               onPlotPendingPalletsBatch={handlePlotPendingPalletsBatch}
+              onUpdateMasterWarehouse={handleUpdateMasterWarehouse}
             />
           )}
 

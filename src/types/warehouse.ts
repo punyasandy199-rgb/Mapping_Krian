@@ -67,6 +67,42 @@ export const WAREHOUSE_LOCATION_GROUPS: WarehouseLocationGroup[] = [
   'Gd. KRIAN'
 ];
 
+export interface RackLevelConfig {
+  level: number; // 1, 2, 3, 4, ...
+  maxPallets: number; // Maksimal pallet pada tingkatan ini (contoh: 7)
+  heightLabel?: string; // Pengaturan keterangan ketinggian (contoh: '1.8 m' / '180 cm')
+}
+
+export interface RackDefinition {
+  code: string; // Contoh: 'A', 'B', 'C', ..., 'I', 'R'
+  rowCount: number; // Jumlah baris huruf (contoh: 10 -> a..j)
+  levels: RackLevelConfig[]; // Daftar tingkatan rak (bisa berbeda tiap rak)
+  keterangan?: string;
+}
+
+export const DEFAULT_SJA3_RACK_CODES = ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'R'] as const;
+
+export function createDefaultRackDefinition(
+  code: string,
+  levelCount: number = 4,
+  rowCount: number = 10,
+  defaultMaxPallets: number = 7
+): RackDefinition {
+  return {
+    code: code.trim().toUpperCase(),
+    rowCount: Math.max(1, Math.min(52, Math.floor(rowCount) || 10)),
+    levels: Array.from({ length: Math.max(1, Math.min(20, Math.floor(levelCount) || 4)) }, (_, idx) => ({
+      level: idx + 1,
+      maxPallets: Math.max(1, Math.min(100, Math.floor(defaultMaxPallets) || 7)),
+      heightLabel: ''
+    }))
+  };
+}
+
+export const DEFAULT_SJA3_RACK_DEFINITIONS: RackDefinition[] = DEFAULT_SJA3_RACK_CODES.map((code) =>
+  createDefaultRackDefinition(code, 4, 10, 7)
+);
+
 export interface MasterWarehouse {
   id: string;
   locationGroup: WarehouseLocationGroup;
@@ -74,6 +110,8 @@ export interface MasterWarehouse {
   namaGudang: string; // Sub Location, e.g. 'Gudang 05', 'Gudang 06'
   subtitle?: string;
   status: 'ACTIVE' | 'MAINTENANCE';
+  storageMode?: 'bin' | 'rack'; // 'rack' khusus struktur Rak multi-tingkat (mis: SJA 3), default 'bin'
+  rackDefinitions?: RackDefinition[]; // Konfigurasi Rak A, B, ..., I, R untuk mode 'rack'
   rackLeftPrefix?: string; // e.g. '5A', '6A'
   rackRightPrefix?: string; // e.g. '5B', '6B'
   leftSlotCount?: number; // default 50
@@ -81,7 +119,7 @@ export interface MasterWarehouse {
   rightPrimaryCount?: number; // default 6
   leftMaxPalletsPerBin?: number; // Maksimal isi pallet per 1 Bin sisi kiri (default 8)
   rightMaxPalletsPerBin?: number; // Maksimal isi pallet per 1 Bin sisi kanan (default 6)
-  binCapacityOverrides?: Record<string, number>; // Aturan khusus kapasitas pallet per nomor Bin, mis: { '5A.1': 10 }
+  binCapacityOverrides?: Record<string, number>; // Aturan khusus kapasitas pallet per nomor Bin/Rak, mis: { '5A.1': 10, 'A.1a': 8 }
   binSecondFloorEnabled?: Record<string, boolean>; // Aturan centang per-Bin untuk lokasi Lantai 2 (a & b), mis: { '5A.1': true } -> 5A.01a & 5A.01b
   keterangan?: string;
 }
@@ -571,16 +609,18 @@ export const DEFAULT_MASTER_WAREHOUSES: MasterWarehouse[] = [
     locationGroup: 'SJA 3',
     kodeGudang: 'GD-SJA3',
     namaGudang: 'Gudang SJA 3',
-    subtitle: 'Denah Rak S3A & S3B · Area SJA 3 Sukodono',
+    subtitle: 'Struktur Rak A–I & R · Area SJA 3 Sukodono',
     status: 'ACTIVE',
+    storageMode: 'rack',
+    rackDefinitions: DEFAULT_SJA3_RACK_DEFINITIONS,
     rackLeftPrefix: 'S3A',
     rackRightPrefix: 'S3B',
     leftSlotCount: 50,
     rightSlotCount: 50,
     rightPrimaryCount: 6,
-    leftMaxPalletsPerBin: 8,
-    rightMaxPalletsPerBin: 6,
-    keterangan: 'Area SJA 3 Sukodono (Input Awal & Transit Oper Gudang)'
+    leftMaxPalletsPerBin: 7,
+    rightMaxPalletsPerBin: 7,
+    keterangan: 'Area SJA 3 Sukodono (Struktur Rak Multi-Tingkat A–I & R)'
   }
 ];
 
@@ -598,7 +638,124 @@ export interface WarehouseRackConfig {
   allSlots: string[];
 }
 
+export function isRackModeWarehouse(warehouse?: MasterWarehouse | null): boolean {
+  if (!warehouse) return false;
+  if (warehouse.storageMode === 'rack') return true;
+  if (warehouse.storageMode === 'bin') return false;
+  return warehouse.locationGroup === 'SJA 3';
+}
+
+export function getRowLetter(rowIndex: number): string {
+  let n = Math.max(0, Math.floor(rowIndex));
+  let result = '';
+  do {
+    result = String.fromCharCode(97 + (n % 26)) + result;
+    n = Math.floor(n / 26) - 1;
+  } while (n >= 0);
+  return result;
+}
+
+export function getRackRowLetters(rowCount: number): string[] {
+  const safeCount = Math.max(1, Math.min(52, Math.floor(rowCount) || 10));
+  return Array.from({ length: safeCount }, (_, i) => getRowLetter(i));
+}
+
+export function getRackDefinitionsForWarehouse(
+  warehouse?: MasterWarehouse | null
+): RackDefinition[] {
+  if (warehouse?.rackDefinitions && warehouse.rackDefinitions.length > 0) {
+    return warehouse.rackDefinitions.map((rack) => ({
+      code: (rack.code || 'A').trim().toUpperCase(),
+      rowCount: Math.max(1, Math.min(52, Math.floor(Number(rack.rowCount) || 10))),
+      keterangan: rack.keterangan,
+      levels: [...(rack.levels || [])]
+        .filter((lv) => Number(lv.level) > 0)
+        .map((lv) => ({
+          level: Math.max(1, Math.floor(Number(lv.level) || 1)),
+          maxPallets: Math.max(1, Math.min(100, Math.floor(Number(lv.maxPallets) || 7))),
+          heightLabel: (lv.heightLabel || '').trim()
+        }))
+        .sort((a, b) => a.level - b.level)
+    }));
+  }
+  if (isRackModeWarehouse(warehouse)) {
+    return DEFAULT_SJA3_RACK_DEFINITIONS.map((r) => ({
+      ...r,
+      levels: r.levels.map((l) => ({ ...l }))
+    }));
+  }
+  return [];
+}
+
+/**
+ * Generates rack slot codes in exact order:
+ * A.1a, A.2a, A.3a, A.4a, A.1b, A.2b, ..., A.1j, A.2j, A.3j, A.4j
+ */
+export function getRackSlotCodes(rack: RackDefinition): string[] {
+  const rackCode = (rack.code || 'A').trim().toUpperCase();
+  const rows = getRackRowLetters(rack.rowCount);
+  const sortedLevels = [...(rack.levels || [])]
+    .filter((l) => Number(l.level) > 0)
+    .sort((a, b) => a.level - b.level);
+  const codes: string[] = [];
+  rows.forEach((rowLetter) => {
+    sortedLevels.forEach((lv) => {
+      codes.push(`${rackCode}.${lv.level}${rowLetter}`);
+    });
+  });
+  return codes;
+}
+
+export function getAllWarehouseRackSlotCodes(warehouse?: MasterWarehouse | null): string[] {
+  const racks = getRackDefinitionsForWarehouse(warehouse);
+  const all: string[] = [];
+  racks.forEach((rack) => {
+    all.push(...getRackSlotCodes(rack));
+  });
+  return all;
+}
+
+export function findRackSlotMeta(
+  binCode: string,
+  warehouse?: MasterWarehouse | null
+): { rack: RackDefinition; level: RackLevelConfig; rowLetter: string; rowIndex: number } | null {
+  if (!isRackModeWarehouse(warehouse)) return null;
+  const parsed = parseBinCode(binCode);
+  if (!parsed.isRackSlot || !parsed.rackCode || parsed.rackLevel === undefined || !parsed.rackRow) {
+    return null;
+  }
+  const racks = getRackDefinitionsForWarehouse(warehouse);
+  const rack = racks.find((r) => r.code.toUpperCase() === parsed.rackCode!.toUpperCase());
+  if (!rack) return null;
+  const level = rack.levels.find((l) => l.level === parsed.rackLevel);
+  if (!level) return null;
+  const rows = getRackRowLetters(rack.rowCount);
+  const rowIndex = rows.indexOf(parsed.rackRow.toLowerCase());
+  return { rack, level, rowLetter: parsed.rackRow.toLowerCase(), rowIndex };
+}
+
 export function getWarehouseRackSlots(warehouse?: MasterWarehouse | null): WarehouseRackConfig {
+  if (isRackModeWarehouse(warehouse)) {
+    const racks = getRackDefinitionsForWarehouse(warehouse);
+    const allSlots = getAllWarehouseRackSlotCodes(warehouse);
+    const firstRack = racks[0];
+    const lastRack = racks[racks.length - 1];
+    const defaultMax = firstRack?.levels?.[0]?.maxPallets || 7;
+    return {
+      leftPrefix: firstRack?.code || 'A',
+      rightPrefix: lastRack?.code || 'R',
+      leftCount: allSlots.length,
+      rightCount: 0,
+      primaryCount: 0,
+      leftMaxPalletsPerBin: defaultMax,
+      rightMaxPalletsPerBin: defaultMax,
+      slotsA: allSlots,
+      slotsB: [],
+      slotsBPrimary: [],
+      allSlots
+    };
+  }
+
   const leftPrefix = (warehouse?.rackLeftPrefix || '5A').trim().toUpperCase();
   const rightPrefix = (warehouse?.rackRightPrefix || '5B').trim().toUpperCase();
   const leftCount = Math.max(1, Math.min(200, Number(warehouse?.leftSlotCount) || 50));
@@ -641,11 +798,15 @@ export function isPalletPendingBinPlot(
 
 export interface ParsedBinCode {
   raw: string;
-  baseBin: string; // e.g. '5A.01', '1A.05'
-  prefix: string; // e.g. '5A'
-  slotNum: number | null; // e.g. 1
-  floor: 'a' | 'b' | null; // 'a' = Lt 1, 'b' = Lt 2, null = standard single-floor bin
-  canonicalCode: string; // e.g. '5A.01a', '5A.01b', or '5A.01'
+  baseBin: string; // e.g. '5A.01', '1A.05', or rack slot 'A.1a'
+  prefix: string; // e.g. '5A' or 'A'
+  slotNum: number | null; // e.g. 1 (bin slot or rack level)
+  floor: 'a' | 'b' | null; // 'a' = Lt 1, 'b' = Lt 2, null = standard single-floor bin or rack slot
+  canonicalCode: string; // e.g. '5A.01a', '5A.01b', '5A.01', or 'A.1a'
+  isRackSlot?: boolean;
+  rackCode?: string;
+  rackLevel?: number;
+  rackRow?: string;
 }
 
 export function parseBinCode(binCode?: string | null): ParsedBinCode {
@@ -662,6 +823,27 @@ export function parseBinCode(binCode?: string | null): ParsedBinCode {
       slotNum: null,
       floor: null,
       canonicalCode: 'BELUM PLOT'
+    };
+  }
+  // Rack slot pattern (SJA 3): letters-only rack code + '.' + non-zero-padded level + lowercase row letter(s)
+  // e.g. A.1a, A.2b, A.4j, R.3c — never collides with 5A.01a, 1A.05, or S3A.01
+  const rackMatch = raw.match(/^([A-Za-z]+)\.([1-9]\d*)([a-zA-Z]{1,2})$/);
+  if (rackMatch) {
+    const rackCode = rackMatch[1].toUpperCase();
+    const rackLevel = parseInt(rackMatch[2], 10);
+    const rackRow = rackMatch[3].toLowerCase();
+    const canonicalCode = `${rackCode}.${rackLevel}${rackRow}`;
+    return {
+      raw,
+      baseBin: canonicalCode,
+      prefix: rackCode,
+      slotNum: rackLevel,
+      floor: null,
+      canonicalCode,
+      isRackSlot: true,
+      rackCode,
+      rackLevel,
+      rackRow
     };
   }
   const dotMatch = raw.match(/^([A-Za-z0-9_-]+)\.0*(\d+)([aAbB])?$/);
@@ -682,6 +864,28 @@ export function parseBinCode(binCode?: string | null): ParsedBinCode {
     floor: null,
     canonicalCode: upper
   };
+}
+
+/**
+ * Formats live text input for Bin or Rack slot codes while preserving casing rules:
+ * - Rack mode: `A.1a` (uppercase rack prefix, lowercase row letter)
+ * - Bin mode: `5A.01a` (uppercase prefix, lowercase floor suffix a/b)
+ */
+export function sanitizeBinInputValue(raw: string, isRackMode: boolean): string {
+  if (isRackMode) {
+    const m = raw.match(/^([a-zA-Z]+)(\.[1-9]\d*)([a-zA-Z]{1,2})$/);
+    if (m) {
+      return `${m[1].toUpperCase()}${m[2]}${m[3].toLowerCase()}`;
+    }
+    const mPartial = raw.match(/^([a-zA-Z]+)(\..*)?$/);
+    if (mPartial) {
+      return `${mPartial[1].toUpperCase()}${mPartial[2] || ''}`;
+    }
+    return raw;
+  }
+  return raw
+    .toUpperCase()
+    .replace(/(\.\d+)([AB])$/, (_, num, fl) => `${num}${fl.toLowerCase()}`);
 }
 
 export function normalizeBinCode(binCode?: string | null): string {
@@ -717,6 +921,7 @@ export function normalizePalletRecordBin(record: PalletRecord): PalletRecord {
 export function formatSubBinCode(binCode: string, floor: 'a' | 'b'): string {
   const parsed = parseBinCode(binCode);
   if (!parsed.baseBin || parsed.baseBin === 'BELUM PLOT') return parsed.baseBin;
+  if (parsed.isRackSlot) return parsed.canonicalCode;
   if (parsed.prefix && parsed.slotNum !== null) {
     return `${parsed.prefix}.${String(parsed.slotNum).padStart(2, '0')}${floor}`;
   }
@@ -803,6 +1008,11 @@ export function getBinMaxCapacity(
     }
   }
 
+  if (parsed.isRackSlot && isRackModeWarehouse(warehouse)) {
+    const meta = findRackSlotMeta(parsed.canonicalCode, warehouse);
+    if (meta) return meta.level.maxPallets;
+  }
+
   const cfg = getWarehouseRackSlots(warehouse);
   const prefix = parsed.prefix || baseUpper.split('.')[0];
   if (prefix && prefix === cfg.rightPrefix) {
@@ -835,14 +1045,36 @@ export function countUniqueActivePalletsInBin(
   return set.size;
 }
 
+function findRackWarehouseByCode(
+  rackCode: string,
+  warehouses: MasterWarehouse[]
+): MasterWarehouse | null {
+  const target = rackCode.trim().toUpperCase();
+  if (!target) return null;
+  return (
+    warehouses.find((w) => {
+      if (!isRackModeWarehouse(w)) return false;
+      return getRackDefinitionsForWarehouse(w).some(
+        (r) => r.code.trim().toUpperCase() === target
+      );
+    }) || null
+  );
+}
+
 export function resolveWarehouseForBin(
   binCode: string,
   warehouses: MasterWarehouse[],
   fallback?: MasterWarehouse | null
 ): MasterWarehouse | null {
-  const upperBin = (binCode || '').trim().toUpperCase();
+  const raw = (binCode || '').trim();
+  const upperBin = raw.toUpperCase();
   if (!upperBin || upperBin === 'BELUM PLOT') {
     return fallback || warehouses[0] || DEFAULT_MASTER_WAREHOUSES[0];
+  }
+  const parsed = parseBinCode(raw);
+  if (parsed.isRackSlot && parsed.rackCode) {
+    const rackWh = findRackWarehouseByCode(parsed.rackCode, warehouses);
+    if (rackWh) return rackWh;
   }
   const prefix = upperBin.split(/[.\s-]+/)[0];
   if (prefix) {
@@ -870,7 +1102,15 @@ export function resolveBinWarehouseDisplayLabel(
   binRecords: Pick<PalletRecord, 'lokasiBin' | 'lokasiGudang'>[] = [],
   fallbackWarehouse?: MasterWarehouse | null
 ): string {
-  const upperBin = (binCode || '').trim().toUpperCase();
+  const raw = (binCode || '').trim();
+  const upperBin = raw.toUpperCase();
+  const parsed = parseBinCode(raw);
+  if (parsed.isRackSlot && parsed.rackCode) {
+    const rackWh = findRackWarehouseByCode(parsed.rackCode, warehouses);
+    if (rackWh) {
+      return `${rackWh.namaGudang.toUpperCase()} · ${rackWh.locationGroup.toUpperCase()}`;
+    }
+  }
   const prefix = upperBin.split(/[.\s-]+/)[0];
 
   if (prefix) {
@@ -929,9 +1169,18 @@ export function resolvePalletWarehouseLocation(
   if (record.lokasiGudang && record.lokasiGudang.trim()) {
     return mapGroupToCanonicalWarehouse(record.lokasiGudang);
   }
-  const upperBin = (record.lokasiBin || '').trim().toUpperCase();
+  const rawBin = (record.lokasiBin || '').trim();
+  const upperBin = rawBin.toUpperCase();
   if (/^(SJA3|SUKODONO)/.test(upperBin)) return 'SJA 3 (SJA Sukodono)';
   if (/^(137|GD\.?\s*137)/.test(upperBin)) return 'Gd 137';
+
+  const parsed = parseBinCode(rawBin);
+  if (parsed.isRackSlot && parsed.rackCode && warehouses.length > 0) {
+    const rackWh = findRackWarehouseByCode(parsed.rackCode, warehouses);
+    if (rackWh) {
+      return mapGroupToCanonicalWarehouse(rackWh.locationGroup);
+    }
+  }
 
   const prefix = upperBin.split('.')[0];
   if (prefix && warehouses.length > 0) {
@@ -953,8 +1202,20 @@ export function isRecordInWarehouseArea(
   allWarehouses: MasterWarehouse[] = DEFAULT_MASTER_WAREHOUSES
 ): boolean {
   const canonicalArea = mapGroupToCanonicalWarehouse(locationGroup);
-  const upperBin = (record.lokasiBin || '').trim().toUpperCase();
+  const rawBin = (record.lokasiBin || '').trim();
+  const upperBin = rawBin.toUpperCase();
   const isPending = isPalletPendingBinPlot(record);
+
+  if (upperBin && upperBin !== 'BELUM PLOT' && !isPending) {
+    const parsed = parseBinCode(rawBin);
+    if (parsed.isRackSlot && parsed.rackCode) {
+      const rackWh = findRackWarehouseByCode(parsed.rackCode, allWarehouses);
+      if (rackWh) {
+        return rackWh.locationGroup === locationGroup;
+      }
+    }
+  }
+
   const prefix =
     upperBin && upperBin !== 'BELUM PLOT' && !isPending
       ? upperBin.split(/[.\s-]+/)[0]
@@ -991,7 +1252,18 @@ export function isRecordInWarehouse(
   if (isPalletPendingBinPlot(record)) {
     return true;
   }
-  const upperBin = (record.lokasiBin || '').trim().toUpperCase();
+  const rawBin = (record.lokasiBin || '').trim();
+  const parsed = parseBinCode(rawBin);
+  if (parsed.isRackSlot && parsed.rackCode && isRackModeWarehouse(wh)) {
+    if (
+      getRackDefinitionsForWarehouse(wh).some(
+        (r) => r.code.trim().toUpperCase() === parsed.rackCode!.toUpperCase()
+      )
+    ) {
+      return true;
+    }
+  }
+  const upperBin = rawBin.toUpperCase();
   const prefix = upperBin.split(/[.\s-]+/)[0];
   const left = (wh.rackLeftPrefix || '').trim().toUpperCase();
   const right = (wh.rackRightPrefix || '').trim().toUpperCase();
@@ -1004,6 +1276,15 @@ export function isRecordInWarehouse(
     (w) => w.locationGroup === wh.locationGroup
   );
   const matchedAnyInGroup = groupWarehouses.some((gw) => {
+    if (parsed.isRackSlot && parsed.rackCode && isRackModeWarehouse(gw)) {
+      if (
+        getRackDefinitionsForWarehouse(gw).some(
+          (r) => r.code.trim().toUpperCase() === parsed.rackCode!.toUpperCase()
+        )
+      ) {
+        return true;
+      }
+    }
     const l = (gw.rackLeftPrefix || '').trim().toUpperCase();
     const r = (gw.rackRightPrefix || '').trim().toUpperCase();
     return Boolean(prefix && ((l && prefix === l) || (r && prefix === r)));

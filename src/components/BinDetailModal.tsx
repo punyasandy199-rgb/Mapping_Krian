@@ -17,7 +17,9 @@ import {
   normalizeBinCode,
   formatSubBinCode,
   isBinSecondFloorEnabled,
-  matchesBinCode
+  matchesBinCode,
+  isRackModeWarehouse,
+  findRackSlotMeta
 } from '../types/warehouse';
 import { QrCodeRenderer } from './QrCodeRenderer';
 import { BarcodeRenderer } from './BarcodeRenderer';
@@ -123,7 +125,9 @@ export const BinDetailModal: React.FC<BinDetailModalProps> = ({
   const subBinA = formatSubBinCode(baseBin, 'a');
   const subBinB = formatSubBinCode(baseBin, 'b');
   const binWarehouse = resolveWarehouseForBin(baseBin, masterWarehouses, null);
-  const isSecondFloorEnabled = isBinSecondFloorEnabled(baseBin, binWarehouse);
+  const isRackMode = isRackModeWarehouse(binWarehouse) && Boolean(parsedBin.isRackSlot);
+  const rackSlotMeta = isRackMode ? findRackSlotMeta(baseBin, binWarehouse) : null;
+  const isSecondFloorEnabled = !isRackMode && isBinSecondFloorEnabled(baseBin, binWarehouse);
 
   // All non-pending records belonging to this base bin (including 5A.1, 5A.01a, 5A.01b)
   const allBaseBinRecords = records.filter(
@@ -522,14 +526,20 @@ export const BinDetailModal: React.FC<BinDetailModalProps> = ({
             <div>
               <div className="flex items-center gap-2 flex-wrap">
                 <h3 className="text-xl font-bold font-mono">
-                  Detail Muatan Bin: {activeViewBinCode}
+                  {isRackMode
+                    ? `Detail Lokasi Rak: ${activeViewBinCode}`
+                    : `Detail Muatan Bin: ${activeViewBinCode}`}
                 </h3>
                 <span className="text-xs font-bold font-mono px-2 py-0.5 rounded bg-blue-100 dark:bg-blue-950 text-blue-800 dark:text-blue-300 border border-blue-300 dark:border-blue-900">
                   {resolvedWarehouseLabel}
                 </span>
               </div>
               <p className="text-xs text-slate-500 mt-0.5">
-                Daftar seluruh pallet dan barang yang tersimpan di lokasi rak ini
+                {rackSlotMeta
+                  ? `Rak ${rackSlotMeta.rack.code} · Tingkat ${rackSlotMeta.level.level} · Baris ${rackSlotMeta.rowLetter}${
+                      rackSlotMeta.level.heightLabel ? ` · Tinggi ${rackSlotMeta.level.heightLabel}` : ''
+                    } · Maks ${rackSlotMeta.level.maxPallets} Pallet`
+                  : 'Daftar seluruh pallet dan barang yang tersimpan di lokasi rak ini'}
               </p>
             </div>
           </div>
@@ -543,8 +553,8 @@ export const BinDetailModal: React.FC<BinDetailModalProps> = ({
           </button>
         </div>
 
-        {/* Per-Bin Rule Checkbox: Lokasi Lantai 2 (hanya muncul rule split a / b jika dicentang di Bin ini) */}
-        {onUpdateMasterWarehouse && binWarehouse && (
+        {/* Per-Bin Rule Checkbox: Lokasi Lantai 2 (khusus mode Bin non-Rak) */}
+        {!isRackMode && onUpdateMasterWarehouse && binWarehouse && (
           <div className="mt-3 p-3 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/90 dark:bg-slate-800/40 space-y-2.5">
             <label className="flex items-center justify-between gap-3 cursor-pointer select-none">
               <div className="flex items-center gap-2.5 min-w-0">

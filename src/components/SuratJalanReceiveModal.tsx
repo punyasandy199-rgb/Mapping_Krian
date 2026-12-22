@@ -9,7 +9,10 @@ import {
   getBinMaxCapacity,
   mapGroupToCanonicalWarehouse,
   isPalletPendingBinPlot,
-  normalizeBinCode
+  normalizeBinCode,
+  isRackModeWarehouse,
+  getRackDefinitionsForWarehouse,
+  getRackSlotCodes
 } from '../types/warehouse';
 import { getPalletBatches } from '../utils/batchCalculator';
 import {
@@ -213,21 +216,22 @@ export const SuratJalanReceiveModal: React.FC<SuratJalanReceiveModalProps> = ({
   if (!isOpen) return null;
 
   const toggleTargetBin = (binCode: string) => {
-    const clean = binCode.trim().toUpperCase();
+    const clean = normalizeBinCode(binCode);
+    const cleanUpper = clean.toUpperCase();
     if (!clean) return;
     setSelectedTargetBins((prev) => {
-      const exists = prev.includes(clean);
-      const next = exists ? prev.filter((b) => b !== clean) : [...prev, clean];
+      const exists = prev.some((b) => b.toUpperCase() === cleanUpper);
+      const next = exists ? prev.filter((b) => b.toUpperCase() !== cleanUpper) : [...prev, clean];
       if (!exists) {
         setActiveTargetBin(clean);
-      } else if (activeTargetBin === clean) {
+      } else if (activeTargetBin.toUpperCase() === cleanUpper) {
         setActiveTargetBin(next[0] || '');
       }
       if (exists) {
         setBinByPalletId((prevMap) => {
           const nextMap = { ...prevMap };
           Object.keys(nextMap).forEach((pid) => {
-            if ((nextMap[pid] || '').trim().toUpperCase() === clean) {
+            if ((nextMap[pid] || '').trim().toUpperCase() === cleanUpper) {
               delete nextMap[pid];
             }
           });
@@ -242,7 +246,7 @@ export const SuratJalanReceiveModal: React.FC<SuratJalanReceiveModalProps> = ({
   const handleAddCustomBins = () => {
     const tokens = customBinInput
       .split(/[,;\n]+/)
-      .map((t) => t.trim().toUpperCase())
+      .map((t) => normalizeBinCode(t))
       .filter(Boolean);
 
     if (tokens.length === 0) return;
@@ -250,7 +254,7 @@ export const SuratJalanReceiveModal: React.FC<SuratJalanReceiveModalProps> = ({
     setSelectedTargetBins((prev) => {
       const next = [...prev];
       tokens.forEach((t) => {
-        if (!next.includes(t)) next.push(t);
+        if (!next.some((b) => b.toUpperCase() === t.toUpperCase())) next.push(t);
       });
       return next;
     });
@@ -261,10 +265,11 @@ export const SuratJalanReceiveModal: React.FC<SuratJalanReceiveModalProps> = ({
 
   const handleTogglePalletForActiveBin = (palletId: string) => {
     if (!activeTargetBin) return;
+    const activeUpper = activeTargetBin.toUpperCase();
     setBinByPalletId((prev) => {
       const next = { ...prev };
       const current = (next[palletId] || '').trim().toUpperCase();
-      if (current === activeTargetBin) {
+      if (current === activeUpper) {
         delete next[palletId];
       } else {
         next[palletId] = activeTargetBin;
@@ -276,14 +281,15 @@ export const SuratJalanReceiveModal: React.FC<SuratJalanReceiveModalProps> = ({
 
   const handleCheckUnassignedIntoActiveBin = (limitToRemainingCap = false) => {
     if (!activeTargetBin) return;
+    const activeUpper = activeTargetBin.toUpperCase();
     const unassigned = sjPallets.filter((p) => !(binByPalletId[p.id] || '').trim());
     if (unassigned.length === 0) return;
 
     let toAssign = unassigned;
     if (limitToRemainingCap) {
-      const capInfo = binCapacityInfoMap.get(activeTargetBin);
+      const capInfo = binCapacityInfoMap.get(activeUpper);
       const alreadyCheckedHere = sjPallets.filter(
-        (p) => (binByPalletId[p.id] || '').trim().toUpperCase() === activeTargetBin
+        (p) => (binByPalletId[p.id] || '').trim().toUpperCase() === activeUpper
       ).length;
       const rem = capInfo ? Math.max(0, capInfo.remaining - alreadyCheckedHere) : unassigned.length;
       if (rem > 0) {
@@ -303,10 +309,11 @@ export const SuratJalanReceiveModal: React.FC<SuratJalanReceiveModalProps> = ({
 
   const handleClearActiveBin = () => {
     if (!activeTargetBin) return;
+    const activeUpper = activeTargetBin.toUpperCase();
     setBinByPalletId((prev) => {
       const next = { ...prev };
       Object.keys(next).forEach((pid) => {
-        if ((next[pid] || '').trim().toUpperCase() === activeTargetBin) {
+        if ((next[pid] || '').trim().toUpperCase() === activeUpper) {
           delete next[pid];
         }
       });
@@ -316,9 +323,11 @@ export const SuratJalanReceiveModal: React.FC<SuratJalanReceiveModalProps> = ({
   };
 
   const addAndActivateTargetBin = (binCode: string) => {
-    const clean = binCode.trim().toUpperCase();
+    const clean = normalizeBinCode(binCode);
     if (!clean) return;
-    setSelectedTargetBins((prev) => (prev.includes(clean) ? prev : [...prev, clean]));
+    setSelectedTargetBins((prev) =>
+      prev.some((b) => b.toUpperCase() === clean.toUpperCase()) ? prev : [...prev, clean]
+    );
     setActiveTargetBin(clean);
     setErrorMsg(null);
   };
@@ -671,27 +680,47 @@ export const SuratJalanReceiveModal: React.FC<SuratJalanReceiveModalProps> = ({
                         }}
                         className="px-2.5 py-2 text-xs font-mono font-bold bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-lg text-slate-900 dark:text-white"
                       >
-                        <option value="">+ Pilih Bin dari Denah Rak...</option>
-                        <optgroup label={`Sisi Kiri (${rackCfg.leftPrefix})`}>
-                          {rackCfg.slotsA.map((bin) => {
-                            const cap = binCapacityInfoMap.get(bin.toUpperCase());
-                            return (
-                              <option key={`opt-a-${bin}`} value={bin}>
-                                Bin {bin}{cap ? ` (${cap.occupied}/${cap.max})` : ''}
-                              </option>
-                            );
-                          })}
-                        </optgroup>
-                        <optgroup label={`Sisi Kanan (${rackCfg.rightPrefix})`}>
-                          {rackCfg.slotsB.map((bin) => {
-                            const cap = binCapacityInfoMap.get(bin.toUpperCase());
-                            return (
-                              <option key={`opt-b-${bin}`} value={bin}>
-                                Bin {bin}{cap ? ` (${cap.occupied}/${cap.max})` : ''}
-                              </option>
-                            );
-                          })}
-                        </optgroup>
+                        <option value="">+ Pilih Lokasi dari Denah Rak...</option>
+                        {isRackModeWarehouse(activePickerWarehouse) ? (
+                          getRackDefinitionsForWarehouse(activePickerWarehouse).map((rack) => (
+                            <optgroup
+                              key={`sj-rack-${rack.code}`}
+                              label={`Rak ${rack.code} (${rack.levels.length} tingkat × ${rack.rowCount} baris)`}
+                            >
+                              {getRackSlotCodes(rack).map((bin) => {
+                                const cap = binCapacityInfoMap.get(bin.toUpperCase());
+                                return (
+                                  <option key={`opt-r-${bin}`} value={bin}>
+                                    {bin}{cap ? ` (${cap.occupied}/${cap.max})` : ''}
+                                  </option>
+                                );
+                              })}
+                            </optgroup>
+                          ))
+                        ) : (
+                          <>
+                            <optgroup label={`Sisi Kiri (${rackCfg.leftPrefix})`}>
+                              {rackCfg.slotsA.map((bin) => {
+                                const cap = binCapacityInfoMap.get(bin.toUpperCase());
+                                return (
+                                  <option key={`opt-a-${bin}`} value={bin}>
+                                    Bin {bin}{cap ? ` (${cap.occupied}/${cap.max})` : ''}
+                                  </option>
+                                );
+                              })}
+                            </optgroup>
+                            <optgroup label={`Sisi Kanan (${rackCfg.rightPrefix})`}>
+                              {rackCfg.slotsB.map((bin) => {
+                                const cap = binCapacityInfoMap.get(bin.toUpperCase());
+                                return (
+                                  <option key={`opt-b-${bin}`} value={bin}>
+                                    Bin {bin}{cap ? ` (${cap.occupied}/${cap.max})` : ''}
+                                  </option>
+                                );
+                              })}
+                            </optgroup>
+                          </>
+                        )}
                       </select>
                     </div>
                   )}
@@ -748,11 +777,11 @@ export const SuratJalanReceiveModal: React.FC<SuratJalanReceiveModalProps> = ({
                       </div>
                       <div className="flex flex-wrap gap-2">
                         {selectedTargetBins.map((bin) => {
-                          const isActive = bin === activeTargetBin;
+                          const isActive = bin.toUpperCase() === activeTargetBin.toUpperCase();
                           const assignedCountHere = sjPallets.filter(
-                            (p) => (binByPalletId[p.id] || '').trim().toUpperCase() === bin
+                            (p) => (binByPalletId[p.id] || '').trim().toUpperCase() === bin.toUpperCase()
                           ).length;
-                          const cap = binCapacityInfoMap.get(bin);
+                          const cap = binCapacityInfoMap.get(bin.toUpperCase());
                           const totalAfterPlot = (cap?.occupied || 0) + assignedCountHere;
                           const isOverCap = cap ? totalAfterPlot > cap.max : false;
 
@@ -804,9 +833,10 @@ export const SuratJalanReceiveModal: React.FC<SuratJalanReceiveModalProps> = ({
 
                     {/* Active Bin Checklist Panel */}
                     {activeTargetBin && (() => {
-                      const activeCap = binCapacityInfoMap.get(activeTargetBin);
+                      const activeUpper = activeTargetBin.toUpperCase();
+                      const activeCap = binCapacityInfoMap.get(activeUpper);
                       const assignedToActive = sjPallets.filter(
-                        (p) => (binByPalletId[p.id] || '').trim().toUpperCase() === activeTargetBin
+                        (p) => (binByPalletId[p.id] || '').trim().toUpperCase() === activeUpper
                       );
                       const unassignedPallets = sjPallets.filter(
                         (p) => !(binByPalletId[p.id] || '').trim()
@@ -897,7 +927,7 @@ export const SuratJalanReceiveModal: React.FC<SuratJalanReceiveModalProps> = ({
                           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2 max-h-72 overflow-y-auto pr-1">
                             {visiblePallets.map((p) => {
                               const assignedBin = (binByPalletId[p.id] || '').trim().toUpperCase();
-                              const isCheckedHere = assignedBin === activeTargetBin;
+                              const isCheckedHere = assignedBin === activeTargetBin.toUpperCase();
                               const isOtherBin = Boolean(assignedBin && !isCheckedHere);
                               const batches = getPalletBatches(p);
                               const batchStr =

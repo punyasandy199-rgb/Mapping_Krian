@@ -28,7 +28,11 @@ import {
   isSukodonoDestination,
   normalizeBinCode,
   parseBinCode,
-  expandBinOptionsForWarehouse
+  expandBinOptionsForWarehouse,
+  isRackModeWarehouse,
+  getRackDefinitionsForWarehouse,
+  getRackSlotCodes,
+  sanitizeBinInputValue
 } from '../types/warehouse';
 import { exportPalletsToCsv } from '../utils/exporter';
 import { sortBinRecordsByLoadingOrder } from '../utils/binSorting';
@@ -2902,9 +2906,10 @@ export const PalletHistoryTable: React.FC<PalletHistoryTableProps> = ({
                     required
                     value={editingRecord.lokasiBin}
                     onChange={(e) => {
-                      const formatted = e.target.value
-                        .toUpperCase()
-                        .replace(/(\.\d+)([AB])$/, (_, num, fl) => `${num}${fl.toLowerCase()}`);
+                      const editIsRack = getWarehouseBinGroups(editingRecord.lokasiGudang).some(
+                        ({ wh }) => isRackModeWarehouse(wh)
+                      );
+                      const formatted = sanitizeBinInputValue(e.target.value, editIsRack);
                       setEditingRecord({
                         ...editingRecord,
                         lokasiBin: formatted
@@ -2918,7 +2923,7 @@ export const PalletHistoryTable: React.FC<PalletHistoryTableProps> = ({
                         });
                       }
                     }}
-                    placeholder="Contoh: 5A.01 atau 5A.01a"
+                    placeholder="Contoh: 5A.01 atau A.1a"
                     className="w-full font-mono font-extrabold text-blue-700 dark:text-blue-300 bg-slate-50 dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-lg px-3 py-2"
                   />
                 </div>
@@ -2943,30 +2948,51 @@ export const PalletHistoryTable: React.FC<PalletHistoryTableProps> = ({
                     <option value="">-- Pilih Bin --</option>
                     {getWarehouseBinGroups(editingRecord.lokasiGudang).map(({ wh, cfg }) => (
                       <React.Fragment key={wh.id}>
-                        <optgroup label={`${wh.namaGudang} Kiri (${cfg.leftPrefix}) · Maks ${cfg.leftMaxPalletsPerBin}`}>
-                          {expandBinOptionsForWarehouse(cfg.slotsA, wh).map((b) => {
-                            const used = binUniqueCountMap.get(b.toUpperCase()) || 0;
-                            const cap = getBinMaxCapacity(b, wh);
-                            const fl = parseBinCode(b).floor;
-                            return (
-                              <option key={b} value={b}>
-                                Bin {b}{fl === 'a' ? ' [Lt 1]' : fl === 'b' ? ' [Lt 2]' : ''} ({used}/{cap})
-                              </option>
-                            );
-                          })}
-                        </optgroup>
-                        <optgroup label={`${wh.namaGudang} Kanan (${cfg.rightPrefix}) · Maks ${cfg.rightMaxPalletsPerBin}`}>
-                          {expandBinOptionsForWarehouse(cfg.slotsB, wh).map((b) => {
-                            const used = binUniqueCountMap.get(b.toUpperCase()) || 0;
-                            const cap = getBinMaxCapacity(b, wh);
-                            const fl = parseBinCode(b).floor;
-                            return (
-                              <option key={b} value={b}>
-                                Bin {b}{fl === 'a' ? ' [Lt 1]' : fl === 'b' ? ' [Lt 2]' : ''} ({used}/{cap})
-                              </option>
-                            );
-                          })}
-                        </optgroup>
+                        {isRackModeWarehouse(wh) ? (
+                          getRackDefinitionsForWarehouse(wh).map((rack) => (
+                            <optgroup
+                              key={`${wh.id}-rack-${rack.code}`}
+                              label={`${wh.namaGudang} · Rak ${rack.code} (${rack.levels.length} tingkat × ${rack.rowCount} baris)`}
+                            >
+                              {getRackSlotCodes(rack).map((b) => {
+                                const used = binUniqueCountMap.get(b.toUpperCase()) || 0;
+                                const cap = getBinMaxCapacity(b, wh);
+                                return (
+                                  <option key={b} value={b}>
+                                    {b} ({used}/{cap})
+                                  </option>
+                                );
+                              })}
+                            </optgroup>
+                          ))
+                        ) : (
+                          <>
+                            <optgroup label={`${wh.namaGudang} Kiri (${cfg.leftPrefix}) · Maks ${cfg.leftMaxPalletsPerBin}`}>
+                              {expandBinOptionsForWarehouse(cfg.slotsA, wh).map((b) => {
+                                const used = binUniqueCountMap.get(b.toUpperCase()) || 0;
+                                const cap = getBinMaxCapacity(b, wh);
+                                const fl = parseBinCode(b).floor;
+                                return (
+                                  <option key={b} value={b}>
+                                    Bin {b}{fl === 'a' ? ' [Lt 1]' : fl === 'b' ? ' [Lt 2]' : ''} ({used}/{cap})
+                                  </option>
+                                );
+                              })}
+                            </optgroup>
+                            <optgroup label={`${wh.namaGudang} Kanan (${cfg.rightPrefix}) · Maks ${cfg.rightMaxPalletsPerBin}`}>
+                              {expandBinOptionsForWarehouse(cfg.slotsB, wh).map((b) => {
+                                const used = binUniqueCountMap.get(b.toUpperCase()) || 0;
+                                const cap = getBinMaxCapacity(b, wh);
+                                const fl = parseBinCode(b).floor;
+                                return (
+                                  <option key={b} value={b}>
+                                    Bin {b}{fl === 'a' ? ' [Lt 1]' : fl === 'b' ? ' [Lt 2]' : ''} ({used}/{cap})
+                                  </option>
+                                );
+                              })}
+                            </optgroup>
+                          </>
+                        )}
                       </React.Fragment>
                     ))}
                   </select>
@@ -3611,35 +3637,61 @@ export const PalletHistoryTable: React.FC<PalletHistoryTableProps> = ({
                       <option value="">-- Kosongkan (Tim {transferKe} yang plot Bin) --</option>
                       {getWarehouseBinGroups(transferKe).map(({ wh, cfg }) => (
                         <React.Fragment key={wh.id}>
-                          <optgroup label={`${wh.namaGudang} Kiri (${cfg.leftPrefix}) · Maks ${cfg.leftMaxPalletsPerBin}`}>
-                            {cfg.slotsA.map((b) => {
-                              const used = binUniqueCountMap.get(b) || 0;
-                              const cap = getBinMaxCapacity(b, wh);
-                              return (
-                                <option key={b} value={b}>
-                                  Bin {b} ({used}/{cap}{used >= cap ? ' PENUH' : ''})
-                                </option>
-                              );
-                            })}
-                          </optgroup>
-                          <optgroup label={`${wh.namaGudang} Kanan (${cfg.rightPrefix}) · Maks ${cfg.rightMaxPalletsPerBin}`}>
-                            {cfg.slotsB.map((b) => {
-                              const used = binUniqueCountMap.get(b) || 0;
-                              const cap = getBinMaxCapacity(b, wh);
-                              return (
-                                <option key={b} value={b}>
-                                  Bin {b} ({used}/{cap}{used >= cap ? ' PENUH' : ''})
-                                </option>
-                              );
-                            })}
-                          </optgroup>
+                          {isRackModeWarehouse(wh) ? (
+                            getRackDefinitionsForWarehouse(wh).map((rack) => (
+                              <optgroup
+                                key={`${wh.id}-tr-${rack.code}`}
+                                label={`${wh.namaGudang} · Rak ${rack.code}`}
+                              >
+                                {getRackSlotCodes(rack).map((b) => {
+                                  const used = binUniqueCountMap.get(b.toUpperCase()) || 0;
+                                  const cap = getBinMaxCapacity(b, wh);
+                                  return (
+                                    <option key={b} value={b}>
+                                      {b} ({used}/{cap}{used >= cap ? ' PENUH' : ''})
+                                    </option>
+                                  );
+                                })}
+                              </optgroup>
+                            ))
+                          ) : (
+                            <>
+                              <optgroup label={`${wh.namaGudang} Kiri (${cfg.leftPrefix}) · Maks ${cfg.leftMaxPalletsPerBin}`}>
+                                {cfg.slotsA.map((b) => {
+                                  const used = binUniqueCountMap.get(b) || 0;
+                                  const cap = getBinMaxCapacity(b, wh);
+                                  return (
+                                    <option key={b} value={b}>
+                                      Bin {b} ({used}/{cap}{used >= cap ? ' PENUH' : ''})
+                                    </option>
+                                  );
+                                })}
+                              </optgroup>
+                              <optgroup label={`${wh.namaGudang} Kanan (${cfg.rightPrefix}) · Maks ${cfg.rightMaxPalletsPerBin}`}>
+                                {cfg.slotsB.map((b) => {
+                                  const used = binUniqueCountMap.get(b) || 0;
+                                  const cap = getBinMaxCapacity(b, wh);
+                                  return (
+                                    <option key={b} value={b}>
+                                      Bin {b} ({used}/{cap}{used >= cap ? ' PENUH' : ''})
+                                    </option>
+                                  );
+                                })}
+                              </optgroup>
+                            </>
+                          )}
                         </React.Fragment>
                       ))}
                     </select>
                     <input
                       type="text"
                       value={transferBinBaru}
-                      onChange={(e) => setTransferBinBaru(e.target.value.toUpperCase())}
+                      onChange={(e) => {
+                        const isTrRack = getWarehouseBinGroups(transferKe).some(({ wh }) =>
+                          isRackModeWarehouse(wh)
+                        );
+                        setTransferBinBaru(sanitizeBinInputValue(e.target.value, isTrRack));
+                      }}
                       placeholder="Atau ketik manual (kosongkan = tunggu plot)"
                       className="w-full font-mono text-[11px] bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg px-2.5 py-1.5 text-slate-800 dark:text-slate-200"
                     />
@@ -3773,20 +3825,37 @@ export const PalletHistoryTable: React.FC<PalletHistoryTableProps> = ({
                     <option value="">-- Kosongkan (Tim {bulkTransferKe} plot per pallet) --</option>
                     {getWarehouseBinGroups(bulkTransferKe).map(({ wh, cfg }) => (
                       <React.Fragment key={wh.id}>
-                        <optgroup label={`${wh.namaGudang} (${cfg.leftPrefix})`}>
-                          {cfg.slotsA.map((b) => (
-                            <option key={b} value={b}>
-                              Bin {b} ({binUniqueCountMap.get(b) || 0}/{getBinMaxCapacity(b, wh)})
-                            </option>
-                          ))}
-                        </optgroup>
-                        <optgroup label={`${wh.namaGudang} (${cfg.rightPrefix})`}>
-                          {cfg.slotsB.map((b) => (
-                            <option key={b} value={b}>
-                              Bin {b} ({binUniqueCountMap.get(b) || 0}/{getBinMaxCapacity(b, wh)})
-                            </option>
-                          ))}
-                        </optgroup>
+                        {isRackModeWarehouse(wh) ? (
+                          getRackDefinitionsForWarehouse(wh).map((rack) => (
+                            <optgroup
+                              key={`${wh.id}-btr-${rack.code}`}
+                              label={`${wh.namaGudang} · Rak ${rack.code}`}
+                            >
+                              {getRackSlotCodes(rack).map((b) => (
+                                <option key={b} value={b}>
+                                  {b} ({binUniqueCountMap.get(b.toUpperCase()) || 0}/{getBinMaxCapacity(b, wh)})
+                                </option>
+                              ))}
+                            </optgroup>
+                          ))
+                        ) : (
+                          <>
+                            <optgroup label={`${wh.namaGudang} (${cfg.leftPrefix})`}>
+                              {cfg.slotsA.map((b) => (
+                                <option key={b} value={b}>
+                                  Bin {b} ({binUniqueCountMap.get(b) || 0}/{getBinMaxCapacity(b, wh)})
+                                </option>
+                              ))}
+                            </optgroup>
+                            <optgroup label={`${wh.namaGudang} (${cfg.rightPrefix})`}>
+                              {cfg.slotsB.map((b) => (
+                                <option key={b} value={b}>
+                                  Bin {b} ({binUniqueCountMap.get(b) || 0}/{getBinMaxCapacity(b, wh)})
+                                </option>
+                              ))}
+                            </optgroup>
+                          </>
+                        )}
                       </React.Fragment>
                     ))}
                   </select>

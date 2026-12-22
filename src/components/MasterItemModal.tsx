@@ -11,8 +11,12 @@ import {
   WarehouseLocationGroup,
   WAREHOUSE_LOCATION_GROUPS,
   COMMON_UNITS,
-  normalizeBinCode
+  normalizeBinCode,
+  isRackModeWarehouse,
+  getRackDefinitionsForWarehouse,
+  getRackSlotCodes
 } from '../types/warehouse';
+import { Sja3RackSettingsModal } from './Sja3RackSettingsModal';
 import {
   Database,
   Plus,
@@ -33,7 +37,8 @@ import {
   Wrench,
   History,
   User,
-  Building
+  Building,
+  Settings2
 } from 'lucide-react';
 
 function normalizeNopol(nopol?: string): string {
@@ -350,6 +355,7 @@ export const MasterItemModal: React.FC<MasterItemModalProps> = ({
   const [whOverrideCapInput, setWhOverrideCapInput] = useState('');
   const [whKeterangan, setWhKeterangan] = useState('');
   const [whError, setWhError] = useState('');
+  const [rackSettingsWarehouse, setRackSettingsWarehouse] = useState<MasterWarehouse | null>(null);
 
   // Memoized Blacklist & History Nopol (must execute unconditionally before early return)
   const activeBlacklistRecords = useMemo(
@@ -933,6 +939,8 @@ export const MasterItemModal: React.FC<MasterItemModalProps> = ({
       onUpdateMasterWarehouse({
         id: editingWarehouseId,
         ...payload,
+        ...(existingWh?.storageMode ? { storageMode: existingWh.storageMode } : {}),
+        ...(existingWh?.rackDefinitions ? { rackDefinitions: existingWh.rackDefinitions } : {}),
         ...(existingWh?.binSecondFloorEnabled
           ? { binSecondFloorEnabled: existingWh.binSecondFloorEnabled }
           : {})
@@ -3108,27 +3116,59 @@ export const MasterItemModal: React.FC<MasterItemModalProps> = ({
                             )}
                           </td>
                           <td className="py-3 px-4 font-mono text-xs text-slate-700">
-                            <div>
-                              Kiri: <span className="font-bold text-blue-700">{wh.rackLeftPrefix || '5A'}.1–{wh.leftSlotCount ?? 50}</span>{' '}
-                              <span className="text-[10px] font-sans font-bold text-blue-800 bg-blue-50 border border-blue-200 px-1.5 py-0.5 rounded">
-                                Maks {wh.leftMaxPalletsPerBin ?? 8} Pallet/Bin
-                              </span>
-                            </div>
-                            <div className="mt-1">
-                              Kanan: <span className="font-bold text-indigo-700">{wh.rackRightPrefix || '5B'}.1–{wh.rightSlotCount ?? 50}</span>{' '}
-                              <span className="text-[10px] font-sans font-bold text-indigo-800 bg-indigo-50 border border-indigo-200 px-1.5 py-0.5 rounded">
-                                Maks {wh.rightMaxPalletsPerBin ?? 6} Pallet/Bin
-                              </span>
-                            </div>
-                            {wh.binCapacityOverrides && Object.keys(wh.binCapacityOverrides).length > 0 && (
-                              <div className="mt-1 text-[10px] font-sans font-semibold text-amber-700">
-                                +{Object.keys(wh.binCapacityOverrides).length} aturan khusus Bin (
-                                {Object.entries(wh.binCapacityOverrides)
-                                  .slice(0, 3)
-                                  .map(([k, v]) => `${k}:${v}`)
-                                  .join(', ')}
-                                {Object.keys(wh.binCapacityOverrides).length > 3 ? '…' : ''})
-                              </div>
+                            {isRackModeWarehouse(wh) ? (
+                              (() => {
+                                const rDefs = getRackDefinitionsForWarehouse(wh);
+                                const totalLocs = rDefs.reduce(
+                                  (sum, r) => sum + getRackSlotCodes(r).length,
+                                  0
+                                );
+                                return (
+                                  <div className="space-y-1.5 font-sans">
+                                    <div className="font-bold text-slate-800">
+                                      Mode Rak Multi-Tingkat ({rDefs.length} Rak)
+                                    </div>
+                                    <div className="text-[11px] font-mono text-slate-600 tabular-nums">
+                                      Rak: <strong>{rDefs.map((r) => r.code).join(', ')}</strong> &middot; {totalLocs} lokasi
+                                    </div>
+                                    {onUpdateMasterWarehouse && (
+                                      <button
+                                        type="button"
+                                        onClick={() => setRackSettingsWarehouse(wh)}
+                                        className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-blue-50 hover:bg-blue-100 text-blue-700 border border-blue-200 text-[11px] font-bold transition-colors cursor-pointer"
+                                      >
+                                        <Settings2 className="w-3.5 h-3.5" />
+                                        <span>Atur Struktur Rak</span>
+                                      </button>
+                                    )}
+                                  </div>
+                                );
+                              })()
+                            ) : (
+                              <>
+                                <div>
+                                  Kiri: <span className="font-bold text-blue-700">{wh.rackLeftPrefix || '5A'}.1–{wh.leftSlotCount ?? 50}</span>{' '}
+                                  <span className="text-[10px] font-sans font-bold text-blue-800 bg-blue-50 border border-blue-200 px-1.5 py-0.5 rounded">
+                                    Maks {wh.leftMaxPalletsPerBin ?? 8} Pallet/Bin
+                                  </span>
+                                </div>
+                                <div className="mt-1">
+                                  Kanan: <span className="font-bold text-indigo-700">{wh.rackRightPrefix || '5B'}.1–{wh.rightSlotCount ?? 50}</span>{' '}
+                                  <span className="text-[10px] font-sans font-bold text-indigo-800 bg-indigo-50 border border-indigo-200 px-1.5 py-0.5 rounded">
+                                    Maks {wh.rightMaxPalletsPerBin ?? 6} Pallet/Bin
+                                  </span>
+                                </div>
+                                {wh.binCapacityOverrides && Object.keys(wh.binCapacityOverrides).length > 0 && (
+                                  <div className="mt-1 text-[10px] font-sans font-semibold text-amber-700">
+                                    +{Object.keys(wh.binCapacityOverrides).length} aturan khusus Bin (
+                                    {Object.entries(wh.binCapacityOverrides)
+                                      .slice(0, 3)
+                                      .map(([k, v]) => `${k}:${v}`)
+                                      .join(', ')}
+                                    {Object.keys(wh.binCapacityOverrides).length > 3 ? '…' : ''})
+                                  </div>
+                                )}
+                              </>
                             )}
                           </td>
                           <td className="py-3 px-4 text-center">
@@ -3211,6 +3251,17 @@ export const MasterItemModal: React.FC<MasterItemModalProps> = ({
           </button>
         </div>
       </div>
+      {rackSettingsWarehouse && onUpdateMasterWarehouse && (
+        <Sja3RackSettingsModal
+          isOpen={Boolean(rackSettingsWarehouse)}
+          warehouse={rackSettingsWarehouse}
+          onClose={() => setRackSettingsWarehouse(null)}
+          onSave={(updated) => {
+            onUpdateMasterWarehouse(updated);
+            setRackSettingsWarehouse(null);
+          }}
+        />
+      )}
     </div>
   );
 };
