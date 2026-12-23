@@ -1,14 +1,20 @@
 import React, { useState, useMemo, useEffect } from 'react';
 import {
   PalletRecord,
+  PalletRowInput,
+  PalletQcStatus,
+  PALLET_QC_STATUSES,
+  COMMON_UNITS,
   OUTBOUND_DESTINATIONS,
+  MasterItem,
   MasterRoute,
   MasterWarehouse,
   DEFAULT_MASTER_ROUTES,
   DEFAULT_MASTER_WAREHOUSES,
   resolveBinWarehouseDisplayLabel,
   matchesBinCode,
-  normalizeBinCode
+  normalizeBinCode,
+  isSja3RackLabelTarget
 } from '../types/warehouse';
 import { QrCodeRenderer } from './QrCodeRenderer';
 import { downloadBinManifestPdf, openBinManifestPdfInNewTab } from '../utils/pdfGenerator';
@@ -30,7 +36,9 @@ import {
   Check,
   GripVertical,
   ArrowUp,
-  ArrowDown
+  ArrowDown,
+  Plus,
+  PackagePlus
 } from 'lucide-react';
 
 interface PrintBinManifestModalProps {
@@ -40,8 +48,10 @@ interface PrintBinManifestModalProps {
   warehouseLabel?: string;
   isolatedScanMode?: boolean;
   records: PalletRecord[];
+  masterItems?: MasterItem[];
   masterWarehouses?: MasterWarehouse[];
   masterRoutes?: MasterRoute[];
+  onAddPallets?: (rows: PalletRowInput[], lokasiBin: string) => Promise<void> | void;
   onReorderPallets?: (orderedRecords: PalletRecord[]) => Promise<void> | void;
   onProcessOutbound?: (palletIds: string[], destination: string, petugas?: string) => Promise<void> | void;
   onRestoreOutbound?: (palletIds: string[]) => Promise<void> | void;
@@ -54,8 +64,10 @@ export const PrintBinManifestModal: React.FC<PrintBinManifestModalProps> = ({
   warehouseLabel,
   isolatedScanMode = false,
   records,
+  masterItems = [],
   masterWarehouses = DEFAULT_MASTER_WAREHOUSES,
   masterRoutes = DEFAULT_MASTER_ROUTES,
+  onAddPallets,
   onReorderPallets,
   onProcessOutbound,
   onRestoreOutbound
@@ -73,6 +85,15 @@ export const PrintBinManifestModal: React.FC<PrintBinManifestModalProps> = ({
     return resolveBinWarehouseDisplayLabel(binCode, masterWarehouses, records);
   }, [warehouseLabel, binCode, masterWarehouses, records]);
 
+  const displayBinCode = useMemo(
+    () => normalizeBinCode(binCode) || binCode.trim(),
+    [binCode]
+  );
+  const isSja3RackLabel = useMemo(
+    () => isSja3RackLabelTarget(displayBinCode, resolvedWarehouseLabel),
+    [displayBinCode, resolvedWarehouseLabel]
+  );
+
   useEffect(() => {
     return () => {
       if (printFallbackUrl) URL.revokeObjectURL(printFallbackUrl);
@@ -86,6 +107,22 @@ export const PrintBinManifestModal: React.FC<PrintBinManifestModalProps> = ({
   const [customDestination, setCustomDestination] = useState<string>('');
   const [petugasName, setPetugasName] = useState('Petugas Lapangan');
   const [isSubmittingOutbound, setIsSubmittingOutbound] = useState(false);
+
+  // Inbound / Penambahan Produk states
+  const [isAddModalOpen, setIsAddModalOpen] = useState(false);
+  const [addNamaBarang, setAddNamaBarang] = useState('');
+  const [addKodeItem, setAddKodeItem] = useState('');
+  const [addNomorPallet, setAddNomorPallet] = useState('');
+  const [addNoBatch, setAddNoBatch] = useState('');
+  const [addQty, setAddQty] = useState('');
+  const [addUnit, setAddUnit] = useState('Box');
+  const [addBoxAwal, setAddBoxAwal] = useState('');
+  const [addBoxAkhir, setAddBoxAkhir] = useState('');
+  const [addStatusQc, setAddStatusQc] = useState<PalletQcStatus>('OK');
+  const [addKeterangan, setAddKeterangan] = useState('');
+  const [addError, setAddError] = useState<string | null>(null);
+  const [addNotice, setAddNotice] = useState<string | null>(null);
+  const [isSubmittingAdd, setIsSubmittingAdd] = useState(false);
 
   const destinationOptions = useMemo(() => {
     const seen = new Set<string>();
@@ -151,8 +188,10 @@ export const PrintBinManifestModal: React.FC<PrintBinManifestModalProps> = ({
 
   const scanUrl =
     typeof window !== 'undefined'
-      ? `${window.location.origin}${window.location.pathname}?bin=${encodeURIComponent(binCode)}`
-      : `?bin=${binCode}`;
+      ? `${window.location.origin}${window.location.pathname}?bin=${encodeURIComponent(
+          isSja3RackLabel ? displayBinCode : binCode
+        )}`
+      : `?bin=${isSja3RackLabel ? displayBinCode : binCode}`;
 
   if (!isOpen || !binCode) return null;
 
@@ -219,6 +258,110 @@ export const PrintBinManifestModal: React.FC<PrintBinManifestModalProps> = ({
       setErrorMessage('Gagal memproses pengambilan produk. Silakan coba lagi.');
     } finally {
       setIsSubmittingOutbound(false);
+    }
+  };
+
+  const handleOpenAddModal = () => {
+    const sample = sortedActiveRecords[0];
+    setAddNamaBarang(sample?.namaBarang || '');
+    setAddKodeItem(sample?.kodeItem || '');
+    setAddNomorPallet('');
+    setAddNoBatch(sample?.noBatch || '');
+    setAddQty(sample?.qtyPallet ? String(sample.qtyPallet) : '');
+    setAddUnit(sample?.unit || 'Box');
+    setAddBoxAwal('');
+    setAddBoxAkhir('');
+    setAddStatusQc('OK');
+    setAddKeterangan('');
+    setAddError(null);
+    setAddNotice(null);
+    setIsAddModalOpen(true);
+  };
+
+  const handleCopyFromActiveItem = () => {
+    const sample = sortedActiveRecords[0];
+    if (!sample) return;
+    setAddNamaBarang(sample.namaBarang || '');
+    setAddKodeItem(sample.kodeItem || '');
+    setAddNoBatch(sample.noBatch || '');
+    setAddUnit(sample.unit || 'Box');
+    setAddQty(sample.qtyPallet ? String(sample.qtyPallet) : '');
+    setAddError(null);
+  };
+
+  const handleNamaBarangChange = (value: string) => {
+    setAddNamaBarang(value);
+    if (addError) setAddError(null);
+    const trimmed = value.trim().toLowerCase();
+    const matched = masterItems.find(
+      (it) =>
+        it.namaBarang.trim().toLowerCase() === trimmed ||
+        it.kodeItem.trim().toLowerCase() === trimmed
+    );
+    if (matched) {
+      setAddNamaBarang(matched.namaBarang);
+      setAddKodeItem(matched.kodeItem);
+      if (matched.satuan) setAddUnit(matched.satuan);
+      if (!addQty && matched.defaultQty) setAddQty(String(matched.defaultQty));
+    }
+  };
+
+  const handleSubmitAddPallet = async (keepOpen: boolean) => {
+    if (!onAddPallets) return;
+    const nama = addNamaBarang.trim();
+    const palletNo = addNomorPallet.trim().toUpperCase();
+    const qtyNum = Number(addQty.trim().replace(',', '.'));
+
+    if (!nama) {
+      setAddError('Nama Produk wajib diisi.');
+      return;
+    }
+    if (!palletNo) {
+      setAddError('Nomor Pallet wajib diisi.');
+      return;
+    }
+    if (!Number.isFinite(qtyNum) || qtyNum <= 0) {
+      setAddError('Qty / Pallet harus angka lebih dari 0.');
+      return;
+    }
+
+    const row: PalletRowInput = {
+      id: `row-add-${Date.now()}`,
+      nomorPallet: palletNo,
+      statusQc: addStatusQc,
+      kodeItem: addKodeItem.trim().toUpperCase() || '-',
+      namaBarang: nama,
+      qtyPallet: qtyNum,
+      unit: addUnit || 'Box',
+      noBatch: addNoBatch.trim().toUpperCase(),
+      boxAwal: addBoxAwal.trim().toUpperCase(),
+      boxAkhir: addBoxAkhir.trim().toUpperCase(),
+      keterangan: addKeterangan.trim()
+    };
+
+    try {
+      setIsSubmittingAdd(true);
+      setAddError(null);
+      await onAddPallets([row], displayBinCode);
+      if (keepOpen) {
+        setAddNomorPallet('');
+        setAddBoxAwal('');
+        setAddBoxAkhir('');
+        setAddKeterangan('');
+        setAddNotice(`Pallet ${palletNo} (${qtyNum} ${row.unit}) berhasil ditambahkan ke ${displayBinCode}.`);
+        setTimeout(() => setAddNotice(null), 3500);
+      } else {
+        setIsAddModalOpen(false);
+        setSuccessMessage(
+          `Pallet ${palletNo} (${qtyNum} ${row.unit}) berhasil ditambahkan ke lokasi ${displayBinCode}!`
+        );
+        setTimeout(() => setSuccessMessage(null), 4500);
+      }
+    } catch (err) {
+      console.error('Gagal menambahkan pallet:', err);
+      setAddError('Gagal menyimpan data pallet ke cloud. Silakan coba lagi.');
+    } finally {
+      setIsSubmittingAdd(false);
     }
   };
 
@@ -353,7 +496,11 @@ export const PrintBinManifestModal: React.FC<PrintBinManifestModalProps> = ({
             <div>
               <div className="flex items-center gap-2 flex-wrap">
                 <h3 className="text-base font-bold text-slate-900 dark:text-white">
-                  {isolatedScanMode ? `Hasil Scan QR Bin: ${binCode}` : `Lembar Muatan & Pengambilan Bin: ${binCode}`}
+                  {isolatedScanMode
+                    ? `Hasil Scan QR ${isSja3RackLabel ? 'Lokasi Rak' : 'Bin'}: ${displayBinCode}`
+                    : isSja3RackLabel
+                    ? `Label Lokasi Rak SJA 3 (1/2 A4 Landscape): ${displayBinCode}`
+                    : `Lembar Muatan & Pengambilan Bin: ${binCode}`}
                 </h3>
                 <span className="text-[11px] font-mono px-2 py-0.5 rounded bg-blue-100 dark:bg-blue-950 text-blue-700 dark:text-blue-300 font-bold border border-blue-200 dark:border-blue-900">
                   {resolvedWarehouseLabel}
@@ -361,7 +508,9 @@ export const PrintBinManifestModal: React.FC<PrintBinManifestModalProps> = ({
               </div>
               <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
                 {isolatedScanMode
-                  ? `Menampilkan khusus muatan pallet yang berada di Bin ${binCode}`
+                  ? `Menampilkan khusus muatan pallet yang berada di ${isSja3RackLabel ? 'Lokasi' : 'Bin'} ${displayBinCode}`
+                  : isSja3RackLabel
+                  ? 'Ukuran cetak 210 × 148,5 mm (A5 Landscape / 1/2 kertas A4) · Centang pallet untuk proses OUT'
                   : 'Petugas dapat mencentang pallet lalu klik "Pengambilan Produk" untuk proses OUT'}
               </p>
             </div>
@@ -399,28 +548,39 @@ export const PrintBinManifestModal: React.FC<PrintBinManifestModalProps> = ({
             </div>
           )}
 
-          {/* Interactive Outbound Action Bar (Visible on screen, hidden on print) */}
-          <div className="print:hidden bg-gradient-to-r from-amber-50 to-orange-50 dark:from-slate-800 dark:to-slate-800/90 border-2 border-amber-300 dark:border-amber-900/60 rounded-xl p-3 sm:p-4 flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3 shadow-xs">
+          {/* Interactive Operational Action Bar: Penambahan & Pengambilan Produk (Visible on screen, hidden on print) */}
+          <div className="print:hidden bg-gradient-to-r from-amber-50 to-orange-50 dark:from-slate-800 dark:to-slate-800/90 border-2 border-amber-300 dark:border-amber-900/60 rounded-xl p-3 sm:p-4 flex flex-col lg:flex-row items-stretch lg:items-center justify-between gap-3 shadow-xs">
             <div className="flex items-center gap-2.5">
               <div className="p-2 bg-amber-500 text-white rounded-lg shadow-xs shrink-0">
                 <Truck className="w-5 h-5" />
               </div>
               <div>
                 <div className="text-xs sm:text-sm font-bold text-slate-900 dark:text-white flex items-center gap-1.5">
-                  <span>Operasional Petugas: Pengambilan Pallet (Outbound)</span>
+                  <span>Operasional Petugas: Penambahan &amp; Pengambilan Produk</span>
                 </div>
                 <p className="text-[11px] text-slate-600 dark:text-slate-300 mt-0.5">
-                  Centang pallet yang diambil dari rak, lalu tentukan lokasi tujuan pengiriman.
+                  Tambahkan pallet baru ke lokasi ini, atau centang pallet lalu proses pengambilan (OUT).
                 </p>
               </div>
             </div>
 
-            <div className="flex items-center gap-2 shrink-0">
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              {onAddPallets && (
+                <button
+                  type="button"
+                  onClick={handleOpenAddModal}
+                  className="flex items-center justify-center gap-1.5 px-4 py-2 text-xs font-black rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white shadow-sm shadow-emerald-600/20 transition-all cursor-pointer"
+                >
+                  <Plus className="w-4 h-4 stroke-[2.5]" />
+                  <span>Penambahan Produk</span>
+                </button>
+              )}
+
               {sortedActiveRecords.length > 0 && (
                 <button
                   type="button"
                   onClick={handleToggleSelectAll}
-                  className="px-3 py-2 text-xs font-semibold bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 border border-slate-300 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 rounded-lg transition-colors flex items-center gap-1.5"
+                  className="px-3 py-2 text-xs font-semibold bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 border border-slate-300 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 rounded-lg transition-colors flex items-center gap-1.5 cursor-pointer"
                 >
                   {selectedPalletIds.size === sortedActiveRecords.length ? (
                     <>
@@ -442,7 +602,7 @@ export const PrintBinManifestModal: React.FC<PrintBinManifestModalProps> = ({
                 disabled={selectedPalletIds.size === 0}
                 className={`flex items-center justify-center gap-2 px-4 py-2 text-xs font-black rounded-lg transition-all shadow-sm ${
                   selectedPalletIds.size > 0
-                    ? 'bg-amber-600 hover:bg-amber-700 text-white shadow-amber-600/20 animate-pulse'
+                    ? 'bg-amber-600 hover:bg-amber-700 text-white shadow-amber-600/20 animate-pulse cursor-pointer'
                     : 'bg-slate-200 dark:bg-slate-800 text-slate-400 cursor-not-allowed'
                 }`}
               >
@@ -455,11 +615,301 @@ export const PrintBinManifestModal: React.FC<PrintBinManifestModalProps> = ({
             </div>
           </div>
 
-          {/* Sheet Document - Designed for clean ink-friendly printing (Portrait 1/2 A4) */}
-          <div className="bg-white text-black border-2 border-slate-900 rounded-xl p-5 sm:p-6 shadow-md print:border-none print:shadow-none print:p-0 print:rounded-none">
-            
-            {/* Top Row: Clean White Header Banner with crisp border - NO BLACK BLOCKING */}
-            <div className="bg-white border-2 border-slate-900 rounded-xl p-4 sm:p-6 mb-3 flex items-start justify-between gap-4">
+          {/* Scoped A5 Landscape (1/2 A4) page rule specifically for SJA 3 Rack Labels */}
+          {isSja3RackLabel && (
+            <style>{`
+              @media print {
+                @page {
+                  size: 210mm 148.5mm;
+                  margin: 5mm;
+                }
+              }
+            `}</style>
+          )}
+
+          {isSja3RackLabel ? (
+            /* SJA 3 Dedicated Location Label — 1/2 A4 Landscape (210 × 148.5 mm) */
+            <div className="bg-white text-black border-2 border-slate-900 rounded-xl overflow-hidden shadow-md print:shadow-none print:rounded-lg print:w-full print:min-h-[136mm] flex flex-col justify-between">
+              {/* Top Section: Huge Bold Location Code (Left) + QR Code (Right) */}
+              <div className="px-6 py-4 sm:px-8 sm:py-5 border-b-2 border-slate-900 flex items-center justify-between gap-6">
+                <div className="min-w-0 flex-1">
+                  <div className="text-[11px] sm:text-xs font-bold uppercase tracking-widest text-slate-500 mb-1">
+                    Lokasi Rak &middot; {resolvedWarehouseLabel}
+                  </div>
+                  <div className="text-6xl sm:text-7xl lg:text-8xl font-black font-mono tracking-tight text-black leading-none break-all">
+                    {displayBinCode}
+                  </div>
+                </div>
+
+                <div className="shrink-0 p-2 bg-white border-2 border-slate-900 rounded-xl flex items-center justify-center">
+                  <QrCodeRenderer
+                    value={scanUrl}
+                    size={124}
+                    showLabel={false}
+                    className="p-0 border-0 shadow-none"
+                  />
+                </div>
+              </div>
+
+              {/* Optional drag-sort hint (screen only) */}
+              {onReorderPallets && sortedActiveRecords.length > 1 && (
+                <div className="print:hidden px-4 py-1.5 bg-blue-50/80 border-b border-blue-200 text-[11px] text-blue-900 flex items-center justify-between gap-2">
+                  <span className="flex items-center gap-1.5 font-medium">
+                    <GripVertical className="w-3.5 h-3.5 text-blue-600 shrink-0" />
+                    <span>
+                      Urutan fisik belum sesuai? <strong>Seret baris (⋮⋮)</strong> atau klik{' '}
+                      <strong>▲ / ▼</strong>.
+                    </span>
+                  </span>
+                  {isReordering && (
+                    <span className="text-[10px] font-bold text-blue-600 animate-pulse">
+                      Menyimpan...
+                    </span>
+                  )}
+                </div>
+              )}
+
+              {/* Bottom Section: Per-Pallet Table */}
+              <div className="flex-1 overflow-x-auto">
+                <table className="w-full text-left border-collapse">
+                  <thead className="bg-slate-100 border-b-2 border-slate-900 text-slate-950 font-black text-xs sm:text-sm">
+                    <tr>
+                      <th className="py-2.5 px-2.5 w-10 text-center border-r border-slate-300 print:hidden">
+                        <button
+                          type="button"
+                          onClick={handleToggleSelectAll}
+                          className="text-slate-700 hover:text-blue-600 transition-colors"
+                          title="Pilih semua / Batalkan"
+                        >
+                          {selectedPalletIds.size > 0 &&
+                          selectedPalletIds.size === sortedActiveRecords.length ? (
+                            <CheckSquare className="w-4 h-4 text-blue-600" />
+                          ) : (
+                            <Square className="w-4 h-4" />
+                          )}
+                        </button>
+                      </th>
+                      {onReorderPallets && (
+                        <th className="py-2.5 px-2 w-16 text-center border-r border-slate-300 print:hidden">
+                          Urut
+                        </th>
+                      )}
+                      <th className="py-2.5 px-2.5 w-11 text-center border-r border-slate-300">No</th>
+                      <th className="py-2.5 px-3.5 border-r border-slate-300">Nama Produk</th>
+                      <th className="py-2.5 px-3 w-32 text-center border-r border-slate-300">
+                        Nomor Pallet
+                      </th>
+                      <th className="py-2.5 px-3 w-36 text-center border-r border-slate-300">
+                        No. Batch
+                      </th>
+                      <th className="py-2.5 px-3.5 w-28 text-right">Qty / Pallet</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-300 text-xs sm:text-sm">
+                    {sortedActiveRecords.map((r, idx) => {
+                      const isSelected = selectedPalletIds.has(r.id);
+                      const canReorder = Boolean(onReorderPallets) && sortedActiveRecords.length > 1;
+                      const isDraggingThis = draggedId === r.id;
+                      const isDropTarget = dragOverId === r.id && draggedId !== r.id;
+                      const batches = getPalletBatches(r);
+
+                      return (
+                        <tr
+                          key={r.id}
+                          draggable={canReorder}
+                          onDragStart={(e) => {
+                            if (!canReorder) return;
+                            setDraggedId(r.id);
+                            e.dataTransfer.effectAllowed = 'move';
+                            e.dataTransfer.setData('text/plain', r.id);
+                          }}
+                          onDragOver={(e) => {
+                            if (!canReorder || !draggedId) return;
+                            e.preventDefault();
+                            e.dataTransfer.dropEffect = 'move';
+                            if (dragOverId !== r.id) setDragOverId(r.id);
+                          }}
+                          onDragLeave={() => {
+                            if (dragOverId === r.id) setDragOverId(null);
+                          }}
+                          onDrop={async (e) => {
+                            e.preventDefault();
+                            const sourceId = draggedId;
+                            setDraggedId(null);
+                            setDragOverId(null);
+                            if (!sourceId) return;
+                            const fromIdx = sortedActiveRecords.findIndex((x) => x.id === sourceId);
+                            if (fromIdx !== -1 && fromIdx !== idx) {
+                              await applyActiveReorder(fromIdx, idx);
+                            }
+                          }}
+                          onDragEnd={() => {
+                            setDraggedId(null);
+                            setDragOverId(null);
+                          }}
+                          onClick={() => handleToggleSelectPallet(r.id)}
+                          className={`cursor-pointer transition-colors ${
+                            isDraggingThis
+                              ? 'opacity-45 bg-blue-50'
+                              : isDropTarget
+                              ? 'bg-blue-100/70 ring-2 ring-inset ring-blue-600'
+                              : isSelected
+                              ? 'bg-amber-100/70 font-semibold'
+                              : idx % 2 === 0
+                              ? 'bg-white hover:bg-slate-50'
+                              : 'bg-slate-50/70 hover:bg-slate-100'
+                          }`}
+                        >
+                          <td
+                            className="py-2.5 px-2.5 text-center border-r border-slate-200 print:hidden"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handleToggleSelectPallet(r.id);
+                            }}
+                          >
+                            <input
+                              type="checkbox"
+                              checked={isSelected}
+                              onChange={(e) => {
+                                e.stopPropagation();
+                                handleToggleSelectPallet(r.id);
+                              }}
+                              onClick={(e) => e.stopPropagation()}
+                              className="w-4 h-4 text-blue-600 rounded border-slate-400 focus:ring-blue-500 cursor-pointer"
+                            />
+                          </td>
+                          {onReorderPallets && (
+                            <td
+                              className="py-2 px-1.5 text-center border-r border-slate-200 print:hidden"
+                              onClick={(e) => e.stopPropagation()}
+                            >
+                              <div className="inline-flex items-center gap-0.5">
+                                <span
+                                  className={`p-1 rounded ${
+                                    canReorder
+                                      ? 'cursor-grab active:cursor-grabbing text-slate-400 hover:text-blue-600 hover:bg-blue-50'
+                                      : 'text-slate-200'
+                                  }`}
+                                >
+                                  <GripVertical className="w-3.5 h-3.5" />
+                                </span>
+                                <button
+                                  type="button"
+                                  disabled={!canReorder || idx === 0 || isReordering}
+                                  onClick={() => applyActiveReorder(idx, idx - 1)}
+                                  className="p-0.5 rounded text-slate-500 hover:text-blue-600 disabled:opacity-25 cursor-pointer"
+                                >
+                                  <ArrowUp className="w-3.5 h-3.5" />
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={!canReorder || idx === sortedActiveRecords.length - 1 || isReordering}
+                                  onClick={() => applyActiveReorder(idx, idx + 1)}
+                                  className="p-0.5 rounded text-slate-500 hover:text-blue-600 disabled:opacity-25 cursor-pointer"
+                                >
+                                  <ArrowDown className="w-3.5 h-3.5" />
+                                </button>
+                              </div>
+                            </td>
+                          )}
+                          <td className="py-2.5 px-2.5 text-center font-bold text-black border-r border-slate-300 font-mono">
+                            {idx + 1}
+                          </td>
+                          <td className="py-2.5 px-3.5 font-bold text-black border-r border-slate-300">
+                            {r.namaBarang || '-'}
+                          </td>
+                          <td className="py-2.5 px-3 text-center font-mono font-black text-black border-r border-slate-300 whitespace-nowrap">
+                            {r.nomorPallet || '-'}
+                          </td>
+                          <td className="py-2.5 px-3 text-center font-mono font-semibold text-black border-r border-slate-300">
+                            {batches.length > 1 ? (
+                              <div className="space-y-0.5">
+                                {batches.map((b, bIdx) => (
+                                  <div key={bIdx}>{b.noBatch || '-'}</div>
+                                ))}
+                              </div>
+                            ) : (
+                              r.noBatch || '-'
+                            )}
+                          </td>
+                          <td className="py-2.5 px-3.5 text-right font-mono font-black text-black whitespace-nowrap">
+                            {batches.length > 1 ? (
+                              <div className="space-y-0.5">
+                                {batches.map((b, bIdx) => (
+                                  <div key={bIdx}>
+                                    {Number(b.qtyBox || 0).toLocaleString('id-ID')}{' '}
+                                    <span className="font-sans font-semibold text-[11px]">
+                                      {r.unit || 'Box'}
+                                    </span>
+                                  </div>
+                                ))}
+                              </div>
+                            ) : (
+                              <>
+                                {Number(r.qtyPallet || 0).toLocaleString('id-ID')}{' '}
+                                <span className="font-sans font-semibold text-xs">
+                                  {r.unit || 'Box'}
+                                </span>
+                              </>
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    })}
+
+                    {/* Blank writable rows up to 7 slots for easy manual updates on rack labels */}
+                    {Array.from(
+                      { length: Math.max(0, 7 - sortedActiveRecords.length) },
+                      (_, bIdx) => {
+                        const rowNo = sortedActiveRecords.length + bIdx + 1;
+                        return (
+                          <tr
+                            key={`blank-${rowNo}`}
+                            className={rowNo % 2 === 1 ? 'bg-white' : 'bg-slate-50/40'}
+                          >
+                            <td className="h-9 border-r border-slate-200 print:hidden" />
+                            {onReorderPallets && (
+                              <td className="h-9 border-r border-slate-200 print:hidden" />
+                            )}
+                            <td className="h-9 px-2.5 text-center font-mono text-xs text-slate-300 border-r border-slate-300">
+                              {rowNo}
+                            </td>
+                            <td className="h-9 border-r border-slate-300" />
+                            <td className="h-9 border-r border-slate-300" />
+                            <td className="h-9 border-r border-slate-300" />
+                            <td className="h-9" />
+                          </tr>
+                        );
+                      }
+                    )}
+                  </tbody>
+                </table>
+              </div>
+
+              {/* Compact Bottom Summary Bar */}
+              <div className="px-4 py-2.5 bg-slate-50 border-t-2 border-slate-900 flex flex-wrap items-center justify-between gap-2 text-xs font-mono">
+                <div className="font-bold text-slate-900">
+                  Total Pallet: {uniqueActivePallets} Pallet &nbsp;|&nbsp; Total Qty:{' '}
+                  {totalActiveQty.toLocaleString('id-ID')}{' '}
+                  {(() => {
+                    const units = Array.from(
+                      new Set(activeRecords.map((r) => (r.unit || 'Box').trim()).filter(Boolean))
+                    );
+                    return units.length === 1 ? units[0] : units.length > 1 ? 'Unit' : 'Box';
+                  })()}
+                </div>
+                <div className="text-[11px] text-slate-600 font-sans">
+                  Dicetak: {new Date().toLocaleDateString('id-ID')}{' '}
+                  {new Date().toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit' })}
+                </div>
+              </div>
+            </div>
+          ) : (
+            /* Sheet Document - Designed for clean ink-friendly printing (Portrait 1/2 A4) */
+            <div className="bg-white text-black border-2 border-slate-900 rounded-xl p-5 sm:p-6 shadow-md print:border-none print:shadow-none print:p-0 print:rounded-none">
+              
+              {/* Top Row: Clean White Header Banner with crisp border - NO BLACK BLOCKING */}
+              <div className="bg-white border-2 border-slate-900 rounded-xl p-4 sm:p-6 mb-3 flex items-start justify-between gap-4">
               {/* Left Column: LOKASI BIN (code in blue) & DIRECT NAMA BARANG (in blue) */}
               <div className="flex-1 pr-2">
                 <div className="text-4xl sm:text-5xl lg:text-6xl font-black font-mono tracking-tight text-black leading-none">
@@ -883,6 +1333,7 @@ export const PrintBinManifestModal: React.FC<PrintBinManifestModalProps> = ({
               </div>
             )}
           </div>
+          )}
         </div>
 
         {/* Modal Actions Footer - hidden on print */}
@@ -901,7 +1352,7 @@ export const PrintBinManifestModal: React.FC<PrintBinManifestModalProps> = ({
             <button
               type="button"
               onClick={handleOpenPdfInNewTab}
-              disabled={isExportingPdf || sortedActiveRecords.length === 0}
+              disabled={isExportingPdf || (!isSja3RackLabel && sortedActiveRecords.length === 0)}
               className="flex items-center gap-1.5 px-3.5 py-2 text-xs font-bold text-blue-700 dark:text-blue-300 bg-blue-50 dark:bg-blue-950/60 hover:bg-blue-100 dark:hover:bg-blue-900/60 border border-blue-300 dark:border-blue-800 rounded-lg shadow-xs transition-all disabled:opacity-50"
               title="Buka file PDF langsung di penampil browser / tab baru"
             >
@@ -912,11 +1363,11 @@ export const PrintBinManifestModal: React.FC<PrintBinManifestModalProps> = ({
             <button
               type="button"
               onClick={handleDownloadPdf}
-              disabled={isExportingPdf || sortedActiveRecords.length === 0}
+              disabled={isExportingPdf || (!isSja3RackLabel && sortedActiveRecords.length === 0)}
               className="flex items-center gap-1.5 px-3.5 py-2 text-xs font-bold text-white bg-emerald-600 hover:bg-emerald-700 rounded-lg shadow-xs transition-all disabled:opacity-50"
             >
               <FileDown className="w-3.5 h-3.5" />
-              <span>Unduh PDF</span>
+              <span>{isSja3RackLabel ? 'Unduh PDF (1/2 A4)' : 'Unduh PDF'}</span>
             </button>
 
             {printFallbackUrl && (
@@ -1138,6 +1589,256 @@ export const PrintBinManifestModal: React.FC<PrintBinManifestModalProps> = ({
                     ? 'Memproses...'
                     : `Konfirmasi Pengambilan (${selectedPalletIds.size} Pallet)`}
                 </span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* POPUP MODAL PENAMBAHAN PRODUK KE LOKASI INI */}
+      {isAddModalOpen && (
+        <div className="fixed inset-0 z-[60] flex items-center justify-center p-4 bg-black/70 backdrop-blur-xs print:hidden">
+          <div className="bg-white dark:bg-slate-900 rounded-2xl max-w-lg w-full border border-slate-200 dark:border-slate-800 shadow-2xl p-5 sm:p-6 space-y-4 max-h-[92vh] overflow-y-auto">
+            {/* Header */}
+            <div className="flex items-start justify-between pb-3 border-b border-slate-200 dark:border-slate-800">
+              <div className="flex items-center gap-2.5">
+                <div className="p-2.5 bg-emerald-600 text-white rounded-xl shadow-xs">
+                  <PackagePlus className="w-5 h-5" />
+                </div>
+                <div>
+                  <h3 className="text-base font-bold text-slate-900 dark:text-white">
+                    Penambahan Produk · {displayBinCode}
+                  </h3>
+                  <p className="text-xs text-slate-500 mt-0.5">
+                    {resolvedWarehouseLabel} · Data langsung masuk ke lokasi ini &amp; label otomatis diperbarui
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setIsAddModalOpen(false)}
+                className="p-1 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            {addError && (
+              <div className="p-2.5 bg-rose-50 dark:bg-rose-950/40 border border-rose-300 dark:border-rose-800 rounded-lg text-xs font-semibold text-rose-700 dark:text-rose-300">
+                {addError}
+              </div>
+            )}
+            {addNotice && !addError && (
+              <div className="p-2.5 bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-300 dark:border-emerald-800 rounded-lg text-xs font-semibold text-emerald-700 dark:text-emerald-300 flex items-center gap-2">
+                <CheckCircle2 className="w-4 h-4 shrink-0" />
+                <span>{addNotice}</span>
+              </div>
+            )}
+
+            {sortedActiveRecords.length > 0 && (
+              <div className="flex items-center justify-between gap-2 px-3 py-2 rounded-lg bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700 text-xs">
+                <span className="text-slate-600 dark:text-slate-300 truncate">
+                  Produk saat ini: <strong>{sortedActiveRecords[0].namaBarang}</strong>
+                </span>
+                <button
+                  type="button"
+                  onClick={handleCopyFromActiveItem}
+                  className="shrink-0 text-[11px] font-bold text-emerald-700 dark:text-emerald-400 hover:underline cursor-pointer"
+                >
+                  Samakan Produk
+                </button>
+              </div>
+            )}
+
+            <div className="space-y-3">
+              <div>
+                <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-300 uppercase mb-1">
+                  Nama Produk <span className="text-rose-500">*</span>
+                </label>
+                <input
+                  type="text"
+                  list="manifest-master-items-list"
+                  value={addNamaBarang}
+                  onChange={(e) => handleNamaBarangChange(e.target.value)}
+                  placeholder="Pilih dari daftar atau ketik nama produk..."
+                  className="w-full px-3 py-2 text-xs font-semibold rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                />
+                {masterItems.length > 0 && (
+                  <datalist id="manifest-master-items-list">
+                    {masterItems.map((it) => (
+                      <option key={it.id || it.kodeItem} value={it.namaBarang}>
+                        {it.kodeItem}
+                      </option>
+                    ))}
+                  </datalist>
+                )}
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-300 uppercase mb-1">
+                    Nomor Pallet <span className="text-rose-500">*</span>
+                  </label>
+                  <input
+                    type="text"
+                    value={addNomorPallet}
+                    onChange={(e) => {
+                      setAddNomorPallet(e.target.value.toUpperCase());
+                      if (addError) setAddError(null);
+                    }}
+                    placeholder="cth: FG1025"
+                    autoFocus
+                    className="w-full px-3 py-2 text-xs font-mono font-bold rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-300 uppercase mb-1">
+                    Kode Item
+                  </label>
+                  <input
+                    type="text"
+                    value={addKodeItem}
+                    onChange={(e) => setAddKodeItem(e.target.value.toUpperCase())}
+                    placeholder="Otomatis dari master"
+                    className="w-full px-3 py-2 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div>
+                  <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-300 uppercase mb-1">
+                    No. Batch
+                  </label>
+                  <input
+                    type="text"
+                    value={addNoBatch}
+                    onChange={(e) => setAddNoBatch(e.target.value.toUpperCase())}
+                    placeholder="cth: B584/26"
+                    className="w-full px-3 py-2 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-300 uppercase mb-1">
+                    Qty / Pallet <span className="text-rose-500">*</span>
+                  </label>
+                  <input
+                    type="text"
+                    inputMode="decimal"
+                    value={addQty}
+                    onChange={(e) => {
+                      const val = e.target.value.replace(/[^\d.,]/g, '');
+                      setAddQty(val);
+                      if (addError) setAddError(null);
+                    }}
+                    placeholder="cth: 15"
+                    className="w-full px-3 py-2 text-xs font-mono font-bold rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-emerald-500 tabular-nums"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-300 uppercase mb-1">
+                    Satuan
+                  </label>
+                  <select
+                    value={addUnit}
+                    onChange={(e) => setAddUnit(e.target.value)}
+                    className="w-full px-3 py-2 text-xs font-semibold rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                  >
+                    {COMMON_UNITS.map((u) => (
+                      <option key={u} value={u}>
+                        {u}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div>
+                  <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-300 uppercase mb-1">
+                    Box Awal (Opsional)
+                  </label>
+                  <input
+                    type="text"
+                    value={addBoxAwal}
+                    onChange={(e) => setAddBoxAwal(e.target.value.toUpperCase())}
+                    placeholder="Opsional"
+                    className="w-full px-3 py-2 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-300 uppercase mb-1">
+                    Box Akhir (Opsional)
+                  </label>
+                  <input
+                    type="text"
+                    value={addBoxAkhir}
+                    onChange={(e) => setAddBoxAkhir(e.target.value.toUpperCase())}
+                    placeholder="Opsional"
+                    className="w-full px-3 py-2 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-300 uppercase mb-1">
+                    Status QC
+                  </label>
+                  <select
+                    value={addStatusQc}
+                    onChange={(e) => setAddStatusQc(e.target.value as PalletQcStatus)}
+                    className="w-full px-3 py-2 text-xs font-bold rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                  >
+                    {PALLET_QC_STATUSES.map((st) => (
+                      <option key={st} value={st}>
+                        {st}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-300 uppercase mb-1">
+                  Keterangan (Opsional)
+                </label>
+                <input
+                  type="text"
+                  value={addKeterangan}
+                  onChange={(e) => setAddKeterangan(e.target.value)}
+                  placeholder="Catatan tambahan jika ada..."
+                  className="w-full px-3 py-2 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                />
+              </div>
+            </div>
+
+            {/* Footer */}
+            <div className="pt-3 border-t border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setIsAddModalOpen(false)}
+                disabled={isSubmittingAdd}
+                className="px-4 py-2 text-xs font-semibold text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg cursor-pointer"
+              >
+                Batal
+              </button>
+              <button
+                type="button"
+                onClick={() => handleSubmitAddPallet(true)}
+                disabled={isSubmittingAdd}
+                className="px-3.5 py-2 text-xs font-bold text-emerald-700 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-950/60 hover:bg-emerald-100 dark:hover:bg-emerald-900/60 border border-emerald-300 dark:border-emerald-700 rounded-lg cursor-pointer disabled:opacity-50"
+              >
+                Simpan &amp; Tambah Lagi
+              </button>
+              <button
+                type="button"
+                onClick={() => handleSubmitAddPallet(false)}
+                disabled={isSubmittingAdd}
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-bold text-white bg-emerald-600 hover:bg-emerald-700 rounded-lg shadow-sm cursor-pointer disabled:opacity-50"
+              >
+                <Plus className="w-4 h-4" />
+                <span>{isSubmittingAdd ? 'Menyimpan...' : 'Simpan Produk'}</span>
               </button>
             </div>
           </div>

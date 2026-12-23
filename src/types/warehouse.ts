@@ -645,6 +645,19 @@ export function isRackModeWarehouse(warehouse?: MasterWarehouse | null): boolean
   return warehouse.locationGroup === 'SJA 3';
 }
 
+/**
+ * Returns true if a location code or warehouse label belongs to the SJA 3 Rack layout
+ * (e.g. A.1a, B.3c, R.4j, or label containing "SJA 3").
+ */
+export function isSja3RackLabelTarget(
+  binCode?: string | null,
+  warehouseLabel?: string | null
+): boolean {
+  if (binCode && parseBinCode(binCode).isRackSlot) return true;
+  if (warehouseLabel && /SJA\s*3/i.test(warehouseLabel)) return true;
+  return false;
+}
+
 export function getRowLetter(rowIndex: number): string {
   let n = Math.max(0, Math.floor(rowIndex));
   let result = '';

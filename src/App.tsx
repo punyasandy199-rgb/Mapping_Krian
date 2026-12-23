@@ -2731,6 +2731,79 @@ export default function App() {
     setLocalMutationVersion((v) => v + 1);
   };
 
+  // Add one or more pallets directly into an existing Bin/Rack location (stays on current view/scan screen)
+  const handleAddPalletsToBin = async (rows: PalletRowInput[], lokasiBin: string) => {
+    const normalizedTarget = normalizeBinCode(lokasiBin) || lokasiBin.trim();
+    const now = new Date();
+    const nowMs = Date.now();
+    const batchId = `BCH-${now.getFullYear().toString().slice(-2)}${String(
+      now.getMonth() + 1
+    ).padStart(2, '0')}${String(now.getDate()).padStart(2, '0')}-${Math.random()
+      .toString(36)
+      .substring(2, 6)
+      .toUpperCase()}`;
+
+    const currentWhForBin = resolveWarehouseForBin(
+      normalizedTarget,
+      masterWarehouses,
+      activeWarehouse
+    );
+    const canonicalWarehouse = mapGroupToCanonicalWarehouse(
+      currentWhForBin?.locationGroup || activeWarehouse?.locationGroup
+    );
+
+    const newPalletRecords: PalletRecord[] = rows.map((row, idx) => {
+      const boxAwalVal = (row.boxAwal || row.batchAwal || '').trim().toUpperCase();
+      const boxAkhirVal = (row.boxAkhir || row.batchAkhir || '').trim().toUpperCase();
+      const noBatchVal = (row.noBatch || '').trim().toUpperCase();
+      const firstCalc = calculateBatchBoxCount(boxAwalVal, boxAkhirVal);
+
+      const allBatches: PalletBatchEntry[] = [
+        {
+          noBatch: noBatchVal,
+          boxAwal: boxAwalVal,
+          boxAkhir: boxAkhirVal,
+          ...(firstCalc?.isValid ? { qtyBox: firstCalc.totalBox } : {})
+        }
+      ];
+
+      const rowTimestamp = new Date(nowMs + idx * 1000).toISOString();
+      return {
+        id: `plt-${nowMs}-${idx}-${Math.random().toString(36).substring(2, 5)}`,
+        nomorPallet: row.nomorPallet.trim().toUpperCase(),
+        statusQc: row.statusQc || 'OK',
+        barcodeNumber: generatePalletBarcode('PLT'),
+        batchId,
+        itemIndex: idx + 1,
+        kodeItem: (row.kodeItem || '-').trim().toUpperCase(),
+        namaBarang: row.namaBarang.trim(),
+        qtyPallet: Number(row.qtyPallet),
+        unit: row.unit || 'Box',
+        noBatch: noBatchVal,
+        boxAwal: boxAwalVal,
+        boxAkhir: boxAkhirVal,
+        batchAwal: boxAwalVal,
+        batchAkhir: boxAkhirVal,
+        batches: allBatches,
+        lokasiBin: normalizedTarget,
+        lokasiGudang: canonicalWarehouse,
+        gudangAsal: canonicalWarehouse,
+        keterangan: row.keterangan?.trim() || '',
+        submittedAt: rowTimestamp,
+        lastUpdateAction: 'Penambahan Produk di Label Lokasi'
+      };
+    });
+
+    setRecords((prev) => [...newPalletRecords, ...prev]);
+    setLocalMutationVersion((v) => v + 1);
+    try {
+      await savePalletRecordsBatch(newPalletRecords);
+    } catch (err) {
+      console.error('Failed to sync added pallet records to cloud:', err);
+      throw err;
+    }
+  };
+
   const handleUpdateRecord = async (updatedRecord: PalletRecord) => {
     const stampedRecord: PalletRecord = {
       ...updatedRecord,
@@ -3389,8 +3462,10 @@ export default function App() {
           scanWarehouse
         )}
         records={binOnlyRecords}
+        masterItems={masterItems}
         masterWarehouses={masterWarehouses}
         masterRoutes={masterRoutes}
+        onAddPallets={handleAddPalletsToBin}
         onReorderPallets={handleReorderPallets}
         onProcessOutbound={handleProcessOutbound}
         onRestoreOutbound={handleRestoreOutbound}
@@ -3491,6 +3566,7 @@ export default function App() {
             requirePortalAccess('Kelola Master Gudang', () => openMasterModal('gudang'))
           }
           records={records}
+          masterItems={masterItems}
           totalSuratJalan={suratJalanHistory.length}
           isCloudConnected={isCloudConnected}
           isDarkMode={isDarkMode}
@@ -4226,6 +4302,7 @@ export default function App() {
               onClearAll={handleClearAllRecords}
               onClearScopedRecords={handleClearScopedRecords}
               onNewInput={() => setActiveTab('input')}
+              onAddPallets={handleAddPalletsToBin}
               onProcessOutbound={handleProcessOutbound}
               onRestoreOutbound={handleRestoreOutbound}
             />
@@ -4481,9 +4558,11 @@ export default function App() {
           activeWarehouse
         )}
         records={records}
+        masterItems={masterItems}
         masterWarehouses={masterWarehouses}
         masterRoutes={masterRoutes}
         suratJalanHistory={suratJalanHistory}
+        onAddPallets={handleAddPalletsToBin}
         onReorderPallets={handleReorderPallets}
         onProcessOutbound={handleProcessOutbound}
         onRestoreOutbound={handleRestoreOutbound}
@@ -4514,8 +4593,10 @@ export default function App() {
           activeWarehouse
         )}
         records={records}
+        masterItems={masterItems}
         masterWarehouses={masterWarehouses}
         masterRoutes={masterRoutes}
+        onAddPallets={handleAddPalletsToBin}
         onReorderPallets={handleReorderPallets}
         onProcessOutbound={handleProcessOutbound}
         onRestoreOutbound={handleRestoreOutbound}

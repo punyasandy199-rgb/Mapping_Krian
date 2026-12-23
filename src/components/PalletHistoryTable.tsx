@@ -1,6 +1,7 @@
 import React, { useState, useMemo, useEffect } from 'react';
 import {
   PalletRecord,
+  PalletRowInput,
   PalletQcStatus,
   PALLET_QC_STATUSES,
   PalletBatchEntry,
@@ -98,6 +99,7 @@ interface PalletHistoryTableProps {
   onClearAll: () => void;
   onClearScopedRecords?: (recordIds: string[]) => void;
   onNewInput: () => void;
+  onAddPallets?: (rows: PalletRowInput[], lokasiBin: string) => Promise<void> | void;
   onProcessOutbound?: (palletIds: string[], destination: string, petugas?: string) => Promise<void> | void;
   onRestoreOutbound?: (palletIds: string[]) => Promise<void> | void;
 }
@@ -142,6 +144,7 @@ export const PalletHistoryTable: React.FC<PalletHistoryTableProps> = ({
   onClearAll,
   onClearScopedRecords,
   onNewInput,
+  onAddPallets,
   onProcessOutbound,
   onRestoreOutbound
 }) => {
@@ -3943,8 +3946,10 @@ export const PalletHistoryTable: React.FC<PalletHistoryTableProps> = ({
             binCode={binManifestTarget.binCode}
             warehouseLabel={targetWhLabel}
             records={targetRecords}
+            masterItems={masterItems}
             masterWarehouses={masterWarehouses}
             masterRoutes={masterRoutes}
+            onAddPallets={onAddPallets}
             onReorderPallets={onReorderPallets}
             onProcessOutbound={onProcessOutbound}
             onRestoreOutbound={onRestoreOutbound}

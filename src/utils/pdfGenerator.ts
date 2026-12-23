@@ -5,7 +5,8 @@ import {
   DEFAULT_MASTER_WAREHOUSES,
   resolveBinWarehouseDisplayLabel,
   matchesBinCode,
-  normalizeBinCode
+  normalizeBinCode,
+  isSja3RackLabelTarget
 } from '../types/warehouse';
 import { encodeCode128B } from './code128';
 import { sortBinRecordsByLoadingOrder } from './binSorting';
@@ -460,6 +461,11 @@ export async function generateBinManifestPdfDoc(
     warehouseLabel?.trim().toUpperCase() ||
     resolveBinWarehouseDisplayLabel(targetBin, DEFAULT_MASTER_WAREHOUSES, binOnlyRecords);
 
+  // Khusus lokasi Rak SJA 3: gunakan format label 1/2 A4 Landscape (A5 Landscape: 210 x 148.5 mm)
+  if (isSja3RackLabelTarget(targetBin, resolvedWhLabel)) {
+    return buildSja3RackLabelPdfDoc(targetBin, binOnlyRecords, resolvedWhLabel);
+  }
+
   // Separate active records from picked (OUT) records
   const activeRecords: PalletRecord[] = [];
   const pickedRecords: PalletRecord[] = [];
@@ -892,6 +898,348 @@ export async function generateBinManifestPdfDoc(
   return doc;
 }
 
+export async function buildSja3RackLabelPdfDoc(
+  binCode: string,
+  binOnlyRecords: PalletRecord[],
+  resolvedWhLabel: string
+): Promise<jsPDF> {
+  // 1/2 ukuran kertas A4 Landscape = A5 Landscape (210mm lebar x 148.5mm tinggi)
+  // Selalu 1 halaman & 1 QR Code saja (skala header/baris otomatis bila baris > 7)
+  const pageWidth = 210;
+  const pageHeight = 148.5;
+  const margin = 6;
+  const contentWidth = pageWidth - margin * 2; // 198mm
+  const cardTop = margin;
+  const cardBottom = pageHeight - margin; // 142.5mm
+  const cardHeight = cardBottom - cardTop; // 136.5mm
+
+  const doc = new jsPDF({
+    orientation: 'landscape',
+    unit: 'mm',
+    format: [pageWidth, pageHeight]
+  });
+
+  const displayLoc = normalizeBinCode(binCode) || binCode.trim();
+  const activeRecords = sortBinRecordsByLoadingOrder(
+    binOnlyRecords.filter((r) => r.status !== 'OUT')
+  );
+  const uniqueActivePallets = new Set(activeRecords.map((r) => r.nomorPallet || r.id)).size;
+  const totalActiveQty = activeRecords.reduce((sum, r) => sum + (Number(r.qtyPallet) || 0), 0);
+  const unitSet = Array.from(
+    new Set(activeRecords.map((r) => (r.unit || 'Box').trim()).filter(Boolean))
+  );
+  const qtyUnitLabel = unitSet.length === 1 ? unitSet[0] : unitSet.length > 1 ? 'Unit' : 'Box';
+
+  const rowCount = activeRecords.length;
+  const isDense = rowCount >= 14;
+  const isCompact = rowCount > 7 && !isDense;
+
+  // Generate single QR code data URL
+  const binScanUrl =
+    typeof window !== 'undefined'
+      ? `${window.location.origin}${window.location.pathname}?bin=${encodeURIComponent(displayLoc)}`
+      : `?bin=${encodeURIComponent(displayLoc)}`;
+
+  let qrDataUrl: string | null = null;
+  try {
+    qrDataUrl = await QRCode.toDataURL(binScanUrl, {
+      margin: 1,
+      width: 360,
+      color: { dark: '#0f172a', light: '#ffffff' }
+    });
+  } catch (err) {
+    console.error('Failed to generate SJA 3 QR in PDF', err);
+  }
+
+  // Adaptive vertical geometry so everything ALWAYS fits on 1 page with 1 QR code
+  const colDividers = [17, 99, 133, 171];
+  const headerH = isDense ? 26 : isCompact ? 30 : 44;
+  const thY = cardTop + headerH;
+  const thH = isDense ? 6.5 : isCompact ? 7 : 9;
+  const footerH = isDense ? 7 : isCompact ? 7.5 : 9.5;
+  const footerY = cardBottom - footerH;
+  const tableBodyStartY = thY + thH;
+  const maxBodyHeight = footerY - tableBodyStartY;
+
+  // Outer card border
+  doc.setFillColor(255, 255, 255);
+  doc.setDrawColor(15, 23, 42);
+  doc.setLineWidth(0.8);
+  doc.roundedRect(margin, cardTop, contentWidth, cardHeight, 2, 2, 'FD');
+
+  // Single QR Code on the right side
+  const qrBoxSize = isDense ? 21 : isCompact ? 24 : 36;
+  const qrBoxX = pageWidth - margin - 4.5 - qrBoxSize;
+  const qrBoxY = cardTop + (headerH - qrBoxSize) / 2;
+  doc.setFillColor(255, 255, 255);
+  doc.setDrawColor(15, 23, 42);
+  doc.setLineWidth(0.45);
+  doc.roundedRect(qrBoxX, qrBoxY, qrBoxSize, qrBoxSize, 1.5, 1.5, 'FD');
+  if (qrDataUrl) {
+    const pad = isDense ? 1.1 : isCompact ? 1.3 : 1.8;
+    doc.addImage(qrDataUrl, 'PNG', qrBoxX + pad, qrBoxY + pad, qrBoxSize - pad * 2, qrBoxSize - pad * 2);
+  }
+
+  // Small tag above location code
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(isDense ? 7 : isCompact ? 7.5 : 8.5);
+  doc.setTextColor(71, 85, 105);
+  doc.text(`LOKASI RAK  ·  ${resolvedWhLabel}`, margin + 6, cardTop + (isDense ? 6.8 : isCompact ? 8 : 10));
+
+  // Huge bold location code (exact casing, e.g. A.1a)
+  const maxLocWidth = qrBoxX - (margin + 6) - 6;
+  let locFontSize = isDense ? 52 : isCompact ? 62 : 84;
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(locFontSize);
+  while (locFontSize > 28 && doc.getTextWidth(displayLoc) > maxLocWidth) {
+    locFontSize -= 2;
+    doc.setFontSize(locFontSize);
+  }
+  doc.setTextColor(0, 0, 0);
+  doc.text(displayLoc, margin + 6, cardTop + (isDense ? 22 : isCompact ? 25.5 : 37));
+
+  // Table header strip
+  doc.setFillColor(241, 245, 249);
+  doc.setDrawColor(15, 23, 42);
+  doc.setLineWidth(0.6);
+  doc.rect(margin, thY, contentWidth, thH, 'FD');
+
+  doc.setDrawColor(148, 163, 184);
+  doc.setLineWidth(0.35);
+  colDividers.forEach((x) => {
+    doc.line(x, thY, x, thY + thH);
+  });
+
+  const thTextY = thY + thH / 2 + 1.2;
+  doc.setTextColor(15, 23, 42);
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(isDense ? 7.8 : isCompact ? 8.2 : 9);
+  doc.text('No', 11.5, thTextY, { align: 'center' });
+  doc.text('Nama Produk', 20, thTextY);
+  doc.text('Nomor Pallet', 116, thTextY, { align: 'center' });
+  doc.text('No. Batch', 152, thTextY, { align: 'center' });
+  doc.text('Qty / Pallet', 201, thTextY, { align: 'right' });
+
+  // Footer summary bar
+  doc.setFillColor(248, 250, 252);
+  doc.setDrawColor(15, 23, 42);
+  doc.setLineWidth(0.5);
+  doc.rect(margin, footerY, contentWidth, footerH, 'FD');
+
+  const footerTextY = footerY + footerH / 2 + 1.1;
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(isDense ? 7.5 : isCompact ? 8 : 8.5);
+  doc.setTextColor(15, 23, 42);
+  doc.text(
+    `Total Pallet: ${uniqueActivePallets} Pallet    |    Total Qty: ${totalActiveQty.toLocaleString('id-ID')} ${qtyUnitLabel}`,
+    margin + 5,
+    footerTextY
+  );
+
+  const now = new Date();
+  const printTs = `${now.toLocaleDateString('id-ID')} ${now.toLocaleTimeString('id-ID', {
+    hour: '2-digit',
+    minute: '2-digit'
+  })}`;
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(isDense ? 7 : isCompact ? 7.5 : 8);
+  doc.setTextColor(71, 85, 105);
+  doc.text(`Dicetak: ${printTs}`, pageWidth - margin - 5, footerTextY, { align: 'right' });
+
+  // Empty slot: render 7 crisp blank writable rows
+  const defaultRowH = 10.5;
+  if (rowCount === 0) {
+    let y = tableBodyStartY;
+    for (let i = 0; i < 7; i++) {
+      const h = i === 6 ? footerY - y : defaultRowH;
+      doc.setFillColor(i % 2 === 0 ? 255 : 250, i % 2 === 0 ? 255 : 250, i % 2 === 0 ? 255 : 250);
+      doc.rect(margin, y, contentWidth, h, 'F');
+      doc.setDrawColor(203, 213, 225);
+      doc.setLineWidth(0.3);
+      doc.line(margin, y + h, pageWidth - margin, y + h);
+      colDividers.forEach((x) => doc.line(x, y, x, y + h));
+
+      doc.setFont('helvetica', 'normal');
+      doc.setFontSize(8.5);
+      doc.setTextColor(148, 163, 184);
+      doc.text(String(i + 1), 11.5, y + h / 2 + 1.2, { align: 'center' });
+      y += h;
+    }
+    return doc;
+  }
+
+  // Collapse multi-batch entries onto 1 line when very dense so every row stays readable on 1 sheet
+  const collapseBatchesInline = rowCount >= 16;
+
+  interface PreparedRow {
+    no: string;
+    nameLines: string[];
+    palletNo: string;
+    batchLines: string[];
+    qtyLines: string[];
+    desiredH: number;
+    maxLines: number;
+  }
+
+  const baseNameFont = isDense ? 7.0 : isCompact ? 7.8 : 8.8;
+  const baseBatchFont = isDense ? 6.5 : isCompact ? 7.2 : 8.5;
+  const baseQtyFont = isDense ? 6.8 : isCompact ? 7.5 : 9.0;
+
+  const preparedRows: PreparedRow[] = activeRecords.map((r, i) => {
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(baseNameFont);
+    const nameLines = doc.splitTextToSize((r.namaBarang || '-').trim(), 76).slice(0, isDense ? 1 : 2);
+
+    const batches = getPalletBatches(r);
+    const unit = r.unit || 'Box';
+    let batchLines: string[];
+    let qtyLines: string[];
+
+    if (batches.length > 1 && collapseBatchesInline) {
+      batchLines = [
+        batches.map((b) => (b.noBatch || '-').trim()).join(', ')
+      ];
+      qtyLines = [`${Number(r.qtyPallet || 0).toLocaleString('id-ID')} ${unit}`];
+    } else {
+      batchLines = batches.length > 0 ? batches.map((b) => (b.noBatch || '-').trim()) : ['-'];
+      qtyLines =
+        batches.length > 1
+          ? batches.map((b) => `${Number(b.qtyBox || 0).toLocaleString('id-ID')} ${unit}`)
+          : [`${Number(r.qtyPallet || 0).toLocaleString('id-ID')} ${unit}`];
+    }
+
+    const maxLines = Math.max(1, nameLines.length, batchLines.length, qtyLines.length);
+    const desiredH =
+      rowCount <= 7
+        ? Math.max(defaultRowH, maxLines * 4.4 + 4)
+        : Math.max(isDense ? 4.4 : 6.0, maxLines * (isDense ? 2.5 : 2.9) + (isDense ? 1.8 : 2.4));
+
+    return {
+      no: String(i + 1),
+      nameLines,
+      palletNo: r.nomorPallet || '-',
+      batchLines,
+      qtyLines,
+      desiredH,
+      maxLines
+    };
+  });
+
+  // Scale row heights smoothly so ALL rows fit exactly inside maxBodyHeight on 1 single page
+  const totalDesiredH = preparedRows.reduce((s, r) => s + r.desiredH, 0);
+  const scaleY = totalDesiredH > maxBodyHeight ? maxBodyHeight / totalDesiredH : 1;
+  const rowHeights = preparedRows.map((r) => r.desiredH * scaleY);
+  const actualRowsTotalH = rowHeights.reduce((s, h) => s + h, 0);
+
+  // If fewer than 7 rows total, pad remaining space up to footer with blank writable rows
+  const extraBlankCount = rowCount < 7 ? 7 - rowCount : 0;
+  const fontScale = scaleY < 1 ? Math.max(0.76, Math.sqrt(scaleY)) : 1;
+
+  let y = tableBodyStartY;
+  preparedRows.forEach((row, rIdx) => {
+    const isLastDataRowWithoutBlank = extraBlankCount === 0 && rIdx === preparedRows.length - 1;
+    const h = isLastDataRowWithoutBlank ? footerY - y : rowHeights[rIdx];
+    const rowBg = rIdx % 2 === 0 ? 255 : 248;
+    doc.setFillColor(rowBg, rowBg, rIdx % 2 === 0 ? 255 : 252);
+    doc.rect(margin, y, contentWidth, h, 'F');
+    doc.setDrawColor(203, 213, 225);
+    doc.setLineWidth(0.28);
+    doc.line(margin, y + h, pageWidth - margin, y + h);
+    colDividers.forEach((x) => doc.line(x, y, x, y + h));
+
+    const effectiveNameFont = Math.max(5.8, baseNameFont * fontScale);
+    const effectiveNoFont = Math.max(5.8, (isDense ? 7.2 : isCompact ? 7.8 : 9) * fontScale);
+    const effectivePalletFont = Math.max(6.0, (isDense ? 7.5 : isCompact ? 8.2 : 9.5) * fontScale);
+    const effectiveBatchFont = Math.max(
+      5.2,
+      (row.batchLines.length > 2 ? baseBatchFont * 0.88 : baseBatchFont) * fontScale
+    );
+    const effectiveQtyFont = Math.max(
+      5.4,
+      (row.qtyLines.length > 2 ? baseQtyFont * 0.88 : baseQtyFont) * fontScale
+    );
+
+    const centerY = y + h / 2 + effectiveNameFont * 0.13;
+
+    // No
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(effectiveNoFont);
+    doc.setTextColor(15, 23, 42);
+    doc.text(row.no, 11.5, centerY, { align: 'center' });
+
+    // Nama Produk
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(effectiveNameFont);
+    doc.setTextColor(0, 0, 0);
+    const nStep = Math.min(4.1, (h - 1.2) / Math.max(1, row.nameLines.length));
+    const nStartY =
+      row.nameLines.length === 1
+        ? centerY
+        : y + (h - (row.nameLines.length - 1) * nStep) / 2 + effectiveNameFont * 0.13;
+    row.nameLines.forEach((line, li) => {
+      doc.text(line, 20, nStartY + li * nStep);
+    });
+
+    // Nomor Pallet
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(effectivePalletFont);
+    doc.setTextColor(15, 23, 42);
+    doc.text(row.palletNo, 116, centerY, { align: 'center' });
+
+    // No. Batch (cleanly fitted within row height)
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(effectiveBatchFont);
+    doc.setTextColor(0, 0, 0);
+    const bStep = Math.min(3.8, (h - 0.8) / Math.max(1, row.batchLines.length));
+    const bStartY =
+      row.batchLines.length === 1
+        ? centerY
+        : y + (h - (row.batchLines.length - 1) * bStep) / 2 + effectiveBatchFont * 0.13;
+    row.batchLines.forEach((bText, bi) => {
+      const fitted = doc.splitTextToSize(bText, 35)[0] || bText;
+      doc.text(fitted, 152, bStartY + bi * bStep, { align: 'center' });
+    });
+
+    // Qty / Pallet (cleanly fitted within row height)
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(effectiveQtyFont);
+    doc.setTextColor(15, 23, 42);
+    const qStep = Math.min(3.8, (h - 0.8) / Math.max(1, row.qtyLines.length));
+    const qStartY =
+      row.qtyLines.length === 1
+        ? centerY
+        : y + (h - (row.qtyLines.length - 1) * qStep) / 2 + effectiveQtyFont * 0.13;
+    row.qtyLines.forEach((qText, qi) => {
+      doc.text(qText, 201, qStartY + qi * qStep, { align: 'right' });
+    });
+
+    y += h;
+  });
+
+  // Pad empty writable rows only when rowCount < 7
+  if (extraBlankCount > 0 && actualRowsTotalH < maxBodyHeight - 2) {
+    const remainingH = footerY - y;
+    const blankH = remainingH / extraBlankCount;
+    for (let i = 0; i < extraBlankCount; i++) {
+      const h = i === extraBlankCount - 1 ? footerY - y : blankH;
+      doc.setFillColor(255, 255, 255);
+      doc.rect(margin, y, contentWidth, h, 'F');
+      doc.setDrawColor(226, 232, 240);
+      doc.setLineWidth(0.3);
+      doc.line(margin, y + h, pageWidth - margin, y + h);
+      colDividers.forEach((x) => doc.line(x, y, x, y + h));
+
+      doc.setFont('helvetica', 'normal');
+      doc.setFontSize(8);
+      doc.setTextColor(203, 213, 225);
+      doc.text(String(rowCount + i + 1), 11.5, y + h / 2 + 1.2, { align: 'center' });
+      y += h;
+    }
+  }
+
+  return doc;
+}
+
 /**
  * Downloads the official Bin Manifest PDF file.
  */
@@ -902,7 +1250,11 @@ export async function downloadBinManifestPdf(
   warehouseLabel?: string
 ): Promise<void> {
   const doc = await generateBinManifestPdfDoc(binCode, records, warehouseLabel);
-  const outputName = filename || `Kartu_Muatan_Bin_${binCode.replace('.', '_')}.pdf`;
+  const safeCode = (normalizeBinCode(binCode) || binCode).replace(/\./g, '_');
+  const isSja3 = isSja3RackLabelTarget(binCode, warehouseLabel);
+  const outputName =
+    filename ||
+    (isSja3 ? `Label_Lokasi_SJA3_${safeCode}.pdf` : `Kartu_Muatan_Bin_${safeCode}.pdf`);
   doc.save(outputName);
 }
 

@@ -1,12 +1,16 @@
 import React, { useState, useMemo } from 'react';
 import kapalApiLogo from '../assets/kapal-api-logo.png';
 import {
+  MasterItem,
   MasterWarehouse,
   WarehouseLocationGroup,
   WAREHOUSE_LOCATION_GROUPS,
   PalletRecord,
   getWarehouseRackSlots,
   isPalletPendingBinPlot,
+  isRackModeWarehouse,
+  isRecordInWarehouse,
+  isRecordInWarehouseArea,
   resolvePalletWarehouseLocation,
   mapGroupToCanonicalWarehouse
 } from '../types/warehouse';
@@ -40,6 +44,7 @@ interface LocationPortalViewProps {
   onOpenPoMonitoring?: () => void;
   onOpenWarehouseManagement: () => void;
   records: PalletRecord[];
+  masterItems?: MasterItem[];
   totalSuratJalan: number;
   isCloudConnected: boolean;
   isDarkMode: boolean;
@@ -57,21 +62,79 @@ type MaintenanceTarget = {
   description: string;
 } | null;
 
-function isRecordInWarehouse(
-  record: PalletRecord,
-  wh: MasterWarehouse,
-  allWarehouses: MasterWarehouse[]
-): boolean {
-  if (isPalletPendingBinPlot(record)) {
-    return (
-      resolvePalletWarehouseLocation(record, allWarehouses) ===
-      mapGroupToCanonicalWarehouse(wh.locationGroup)
-    );
+function parseWeightKgFromItemName(namaBarang?: string): number | null {
+  if (!namaBarang) return null;
+  const multiMatch = namaBarang.match(/(\d+(?:[.,]\d+)?)\s*[xX×]\s*(\d+(?:[.,]\d+)?)\s*KG\b/i);
+  if (multiMatch) {
+    const mult = parseFloat(multiMatch[1].replace(',', '.'));
+    const kg = parseFloat(multiMatch[2].replace(',', '.'));
+    if (Number.isFinite(mult) && Number.isFinite(kg) && mult > 0 && kg > 0) {
+      return mult * kg;
+    }
   }
-  const prefix = (record.lokasiBin || '').trim().toUpperCase().split('.')[0];
-  const left = (wh.rackLeftPrefix || '').trim().toUpperCase();
-  const right = (wh.rackRightPrefix || '').trim().toUpperCase();
-  return Boolean(prefix && (prefix === left || prefix === right));
+  const singleMatch = namaBarang.match(/(\d+(?:[.,]\d+)?)\s*KG\b/i);
+  if (singleMatch) {
+    const kg = parseFloat(singleMatch[1].replace(',', '.'));
+    if (Number.isFinite(kg) && kg > 0) return kg;
+  }
+  return null;
+}
+
+interface WarehouseStockSummary {
+  activePallets: number;
+  totalBoxes: number;
+  totalKg: number;
+  activeBins: number;
+  pendingPlot: number;
+}
+
+function computeStockSummary(
+  activeRecords: PalletRecord[],
+  itemWeightLookup: Map<string, number>
+): WarehouseStockSummary {
+  const uniquePalletSet = new Set<string>();
+  const activeBinSet = new Set<string>();
+  let pendingPlot = 0;
+  let totalBoxes = 0;
+  let totalKg = 0;
+
+  for (const r of activeRecords) {
+    uniquePalletSet.add((r.nomorPallet || r.id).trim().toUpperCase());
+    if (isPalletPendingBinPlot(r)) {
+      pendingPlot += 1;
+    } else {
+      const binCode = (r.lokasiBin || '').trim().toUpperCase();
+      if (binCode) activeBinSet.add(binCode);
+    }
+
+    const qty = Number(r.qtyPallet) || 0;
+    const unitLower = (r.unit || '').trim().toLowerCase();
+    if (unitLower === 'kg') {
+      totalKg += qty;
+    } else {
+      totalBoxes += qty;
+      const kode = (r.kodeItem || '').trim().toUpperCase();
+      const nama = (r.namaBarang || '').trim().toUpperCase();
+      let perBox = 30;
+      if (kode && itemWeightLookup.has(kode)) {
+        perBox = itemWeightLookup.get(kode)!;
+      } else if (nama && itemWeightLookup.has(nama)) {
+        perBox = itemWeightLookup.get(nama)!;
+      } else {
+        const parsed = parseWeightKgFromItemName(r.namaBarang);
+        if (parsed !== null) perBox = parsed;
+      }
+      totalKg += qty * perBox;
+    }
+  }
+
+  return {
+    activePallets: uniquePalletSet.size,
+    totalBoxes: Math.round(totalBoxes * 100) / 100,
+    totalKg: Math.round(totalKg * 100) / 100,
+    activeBins: activeBinSet.size,
+    pendingPlot
+  };
 }
 
 export const LocationPortalView: React.FC<LocationPortalViewProps> = ({
@@ -83,6 +146,7 @@ export const LocationPortalView: React.FC<LocationPortalViewProps> = ({
   onOpenPoMonitoring,
   onOpenWarehouseManagement,
   records,
+  masterItems = [],
   totalSuratJalan,
   isCloudConnected,
   isDarkMode,
@@ -116,36 +180,30 @@ export const LocationPortalView: React.FC<LocationPortalViewProps> = ({
     }
   };
 
-  // Hitung statistik live per warehouse
+  // Lookup berat per Box (Kg) dari Master Barang
+  const itemWeightLookup = useMemo(() => {
+    const map = new Map<string, number>();
+    masterItems.forEach((m) => {
+      const w = Number(m.beratPerBoxKg);
+      if (Number.isFinite(w) && w > 0) {
+        if (m.kodeItem) map.set(m.kodeItem.trim().toUpperCase(), w);
+        if (m.namaBarang) map.set(m.namaBarang.trim().toUpperCase(), w);
+      }
+    });
+    return map;
+  }, [masterItems]);
+
+  // Hitung statistik live per warehouse (stok aktif non-OUT)
   const warehouseStatsMap = useMemo(() => {
-    const map = new Map<
-      string,
-      { activePallets: number; totalBoxes: number; activeBins: number; pendingPlot: number }
-    >();
+    const map = new Map<string, WarehouseStockSummary>();
     masterWarehouses.forEach((wh) => {
       const whRecords = records.filter(
         (r) => r.status !== 'OUT' && isRecordInWarehouse(r, wh, masterWarehouses)
       );
-      const pendingPlot = whRecords.filter((r) => isPalletPendingBinPlot(r)).length;
-      const activeBins = new Set(
-        whRecords
-          .filter((r) => !isPalletPendingBinPlot(r))
-          .map((r) => (r.lokasiBin || '').trim().toUpperCase())
-          .filter(Boolean)
-      ).size;
-      const totalBoxes = whRecords.reduce(
-        (sum, r) => sum + (Number(r.qtyPallet) || 0),
-        0
-      );
-      map.set(wh.id, {
-        activePallets: whRecords.length,
-        totalBoxes,
-        activeBins,
-        pendingPlot
-      });
+      map.set(wh.id, computeStockSummary(whRecords, itemWeightLookup));
     });
     return map;
-  }, [masterWarehouses, records]);
+  }, [masterWarehouses, records, itemWeightLookup]);
 
   // Warehouses untuk Level 2 saat lokasi dipilih
   const selectedGroupWarehouses = useMemo(() => {
@@ -283,35 +341,31 @@ export const LocationPortalView: React.FC<LocationPortalViewProps> = ({
 
                 if (isActive) {
                   const canonicalGroupWh = mapGroupToCanonicalWarehouse(group);
-                  const groupRecordsCount = records.filter(
+                  const groupActiveRecords = records.filter(
                     (r) =>
-                      groupWarehouses.some((wh) => isRecordInWarehouse(r, wh, masterWarehouses)) ||
-                      (isPalletPendingBinPlot(r) &&
-                        resolvePalletWarehouseLocation(r, masterWarehouses) === canonicalGroupWh)
-                  ).length;
+                      r.status !== 'OUT' &&
+                      isRecordInWarehouseArea(r, group, masterWarehouses)
+                  );
+                  const groupSummary = computeStockSummary(
+                    groupActiveRecords,
+                    itemWeightLookup
+                  );
                   const groupPendingCount = records.filter(
                     (r) =>
                       r.status !== 'OUT' &&
                       isPalletPendingBinPlot(r) &&
                       resolvePalletWarehouseLocation(r, masterWarehouses) === canonicalGroupWh
                   ).length;
-                  const groupActiveBinsCount = new Set(
-                    records
-                      .filter(
-                        (r) =>
-                          r.status !== 'OUT' &&
-                          !isPalletPendingBinPlot(r) &&
-                          groupWarehouses.some((wh) => isRecordInWarehouse(r, wh, masterWarehouses))
-                      )
-                      .map((r) => (r.lokasiBin || '').toUpperCase())
-                  ).size;
+                  const isGroupRackMode = activeSubWarehouses.some((w) =>
+                    isRackModeWarehouse(w)
+                  );
 
                   return (
                     <button
                       key={group}
                       type="button"
                       onClick={() => onSelectLocationGroup(group)}
-                      className="group relative text-left rounded-2xl p-6 sm:p-7 bg-gradient-to-br from-blue-600 via-blue-600 to-blue-700 hover:from-blue-500 hover:to-blue-700 text-white border border-blue-500/80 shadow-xl shadow-blue-600/20 hover:shadow-2xl hover:shadow-blue-600/30 hover:-translate-y-1 transition-all duration-200 flex flex-col justify-between min-h-[235px] cursor-pointer focus-visible:outline-none focus-visible:ring-4 focus-visible:ring-blue-400"
+                      className="group relative text-left rounded-2xl p-6 sm:p-7 bg-gradient-to-br from-blue-600 via-blue-600 to-blue-700 hover:from-blue-500 hover:to-blue-700 text-white border border-blue-500/80 shadow-xl shadow-blue-600/20 hover:shadow-2xl hover:shadow-blue-600/30 hover:-translate-y-1 transition-all duration-200 flex flex-col justify-between min-h-[260px] cursor-pointer focus-visible:outline-none focus-visible:ring-4 focus-visible:ring-blue-400"
                     >
                       <div>
                         <div className="flex items-center justify-between gap-2 mb-5">
@@ -337,11 +391,40 @@ export const LocationPortalView: React.FC<LocationPortalViewProps> = ({
                             {groupPendingCount} Operan Siap Plot Bin
                           </div>
                         )}
+
+                        <div className="mt-4 grid grid-cols-3 divide-x divide-white/20 rounded-xl bg-white/12 border border-white/20 py-2.5 px-1">
+                          <div className="px-2 text-center">
+                            <span className="block text-[10px] font-semibold uppercase tracking-wider text-blue-100/90">
+                              Pallet
+                            </span>
+                            <span className="block text-sm sm:text-[15px] font-extrabold font-mono tabular-nums text-white mt-0.5 truncate">
+                              {groupSummary.activePallets.toLocaleString('id-ID')}
+                            </span>
+                          </div>
+                          <div className="px-2 text-center">
+                            <span className="block text-[10px] font-semibold uppercase tracking-wider text-blue-100/90">
+                              Box
+                            </span>
+                            <span className="block text-sm sm:text-[15px] font-extrabold font-mono tabular-nums text-white mt-0.5 truncate">
+                              {groupSummary.totalBoxes.toLocaleString('id-ID')}
+                            </span>
+                          </div>
+                          <div className="px-2 text-center">
+                            <span className="block text-[10px] font-semibold uppercase tracking-wider text-blue-100/90">
+                              Kg
+                            </span>
+                            <span className="block text-sm sm:text-[15px] font-extrabold font-mono tabular-nums text-white mt-0.5 truncate">
+                              {groupSummary.totalKg.toLocaleString('id-ID')}
+                            </span>
+                          </div>
+                        </div>
                       </div>
 
-                      <div className="mt-6 pt-4 border-t border-white/20 flex items-center justify-between gap-2">
-                        <div className="text-xs font-mono tabular-nums text-blue-50">
-                          {groupRecordsCount} Data · {groupActiveBinsCount} Bin · {totalSuratJalan} SJ
+                      <div className="mt-5 pt-4 border-t border-white/20 flex items-center justify-between gap-2">
+                        <div className="text-[11px] font-mono tabular-nums text-blue-50 whitespace-nowrap">
+                          {groupSummary.activeBins.toLocaleString('id-ID')}{' '}
+                          {isGroupRackMode ? 'Rak' : 'Bin'} ·{' '}
+                          {totalSuratJalan.toLocaleString('id-ID')} SJ
                         </div>
                         <span className="inline-flex items-center gap-1.5 text-xs font-bold text-white group-hover:translate-x-0.5 transition-transform whitespace-nowrap shrink-0">
                           {!isPortalAuthenticated && <Lock className="w-3.5 h-3.5 text-blue-100" />}
@@ -501,6 +584,7 @@ export const LocationPortalView: React.FC<LocationPortalViewProps> = ({
                   const stats = warehouseStatsMap.get(wh.id) || {
                     activePallets: 0,
                     totalBoxes: 0,
+                    totalKg: 0,
                     activeBins: 0,
                     pendingPlot: 0
                   };
@@ -604,11 +688,38 @@ export const LocationPortalView: React.FC<LocationPortalViewProps> = ({
                             </span>
                           </div>
                         </div>
+                        <div className="mt-3 grid grid-cols-3 divide-x divide-white/20 rounded-xl bg-white/12 border border-white/20 py-2.5 px-1">
+                          <div className="px-2 text-center">
+                            <span className="block text-[10px] font-semibold uppercase tracking-wider text-blue-100/90">
+                              Pallet
+                            </span>
+                            <span className="block text-sm sm:text-[15px] font-extrabold font-mono tabular-nums text-white mt-0.5 truncate">
+                              {stats.activePallets.toLocaleString('id-ID')}
+                            </span>
+                          </div>
+                          <div className="px-2 text-center">
+                            <span className="block text-[10px] font-semibold uppercase tracking-wider text-blue-100/90">
+                              Box
+                            </span>
+                            <span className="block text-sm sm:text-[15px] font-extrabold font-mono tabular-nums text-white mt-0.5 truncate">
+                              {stats.totalBoxes.toLocaleString('id-ID')}
+                            </span>
+                          </div>
+                          <div className="px-2 text-center">
+                            <span className="block text-[10px] font-semibold uppercase tracking-wider text-blue-100/90">
+                              Kg
+                            </span>
+                            <span className="block text-sm sm:text-[15px] font-extrabold font-mono tabular-nums text-white mt-0.5 truncate">
+                              {stats.totalKg.toLocaleString('id-ID')}
+                            </span>
+                          </div>
+                        </div>
                       </div>
 
-                      <div className="mt-6 pt-4 border-t border-white/20 flex items-center justify-between gap-2">
-                        <div className="text-xs font-mono tabular-nums text-blue-50">
-                          {stats.activePallets} Pallet · {stats.totalBoxes} Box · {stats.activeBins} Bin
+                      <div className="mt-5 pt-4 border-t border-white/20 flex items-center justify-between gap-2">
+                        <div className="text-[11px] font-mono tabular-nums text-blue-50 whitespace-nowrap">
+                          {stats.activeBins.toLocaleString('id-ID')}{' '}
+                          {isRackModeWarehouse(wh) ? 'Lokasi Rak' : 'Bin'}
                         </div>
                         <span className="inline-flex items-center gap-1.5 text-xs font-bold text-white group-hover:translate-x-0.5 transition-transform whitespace-nowrap shrink-0">
                           <span>{isGudang6 ? 'Buka Peta Gudang 6' : `Buka Denah ${wh.namaGudang}`}</span>

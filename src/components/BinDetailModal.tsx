@@ -2,8 +2,10 @@ import React, { useState, useEffect } from 'react';
 import {
   PalletRecord,
   SuratJalanRecord,
+  MasterItem,
   MasterWarehouse,
   MasterRoute,
+  PalletRowInput,
   DEFAULT_MASTER_WAREHOUSES,
   DEFAULT_MASTER_ROUTES,
   computePalletStockStatus,
@@ -53,6 +55,7 @@ interface BinDetailModalProps {
   binCode: string | null;
   warehouseLabel?: string;
   records: PalletRecord[];
+  masterItems?: MasterItem[];
   masterWarehouses?: MasterWarehouse[];
   masterRoutes?: MasterRoute[];
   suratJalanHistory?: SuratJalanRecord[];
@@ -60,6 +63,7 @@ interface BinDetailModalProps {
   onClose: () => void;
   onPrintPallet?: (record: PalletRecord) => void;
   onPrintManifest?: (binCode: string) => void;
+  onAddPallets?: (rows: PalletRowInput[], lokasiBin: string) => Promise<void> | void;
   onReorderPallets?: (orderedRecords: PalletRecord[]) => Promise<void> | void;
   onProcessOutbound?: (palletIds: string[], destination: string, petugas?: string) => Promise<void> | void;
   onRestoreOutbound?: (palletIds: string[]) => Promise<void> | void;
@@ -74,6 +78,7 @@ export const BinDetailModal: React.FC<BinDetailModalProps> = ({
   binCode,
   warehouseLabel,
   records,
+  masterItems = [],
   masterWarehouses = DEFAULT_MASTER_WAREHOUSES,
   masterRoutes = DEFAULT_MASTER_ROUTES,
   suratJalanHistory = [],
@@ -81,6 +86,7 @@ export const BinDetailModal: React.FC<BinDetailModalProps> = ({
   onClose,
   onPrintPallet,
   onPrintManifest,
+  onAddPallets,
   onReorderPallets,
   onProcessOutbound,
   onRestoreOutbound,
@@ -1200,27 +1206,35 @@ export const BinDetailModal: React.FC<BinDetailModalProps> = ({
               <span>Ekspor Excel (.csv)</span>
             </button>
 
-            {itemsInBin.length > 0 && (
+            {(itemsInBin.length > 0 || isRackMode) && (
               <>
                 <button
                   type="button"
                   onClick={handleDownloadPdf}
                   disabled={isDownloadingPdf}
                   className="flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold text-emerald-700 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-950/60 hover:bg-emerald-100 dark:hover:bg-emerald-900/60 rounded-lg border border-emerald-300 dark:border-emerald-800 transition-colors disabled:opacity-50"
-                  title="Unduh dokumen PDF kartu kendali muatan Bin ini"
+                  title={
+                    isRackMode
+                      ? 'Unduh PDF Label Lokasi SJA 3 ukuran 1/2 A4 Landscape'
+                      : 'Unduh dokumen PDF kartu kendali muatan Bin ini'
+                  }
                 >
                   <FileDown className="w-3.5 h-3.5" />
-                  <span>Unduh PDF Bin</span>
+                  <span>{isRackMode ? 'Unduh PDF Label (1/2 A4)' : 'Unduh PDF Bin'}</span>
                 </button>
 
                 <button
                   type="button"
                   onClick={() => setIsPrintManifestOpen(true)}
                   className="flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-bold text-white bg-slate-900 hover:bg-slate-800 rounded-lg transition-colors shadow-sm"
-                  title="Buka dialog cetak lembar manifest kendali Bin (QR Code & Daftar Barang)"
+                  title={
+                    isRackMode
+                      ? 'Buka preview & cetak Label Lokasi SJA 3 (QR Code & Tabel Pallet, 1/2 A4 Landscape)'
+                      : 'Buka dialog cetak lembar manifest kendali Bin (QR Code & Daftar Barang)'
+                  }
                 >
                   <Printer className="w-3.5 h-3.5" />
-                  <span>Cetak Lembar Bin (QR)</span>
+                  <span>{isRackMode ? 'Cetak Label Lokasi (QR)' : 'Cetak Lembar Bin (QR)'}</span>
                 </button>
               </>
             )}
@@ -1242,8 +1256,10 @@ export const BinDetailModal: React.FC<BinDetailModalProps> = ({
           binCode={activeViewBinCode}
           warehouseLabel={resolvedWarehouseLabel}
           records={itemsInBin}
+          masterItems={masterItems}
           masterWarehouses={masterWarehouses}
           masterRoutes={masterRoutes}
+          onAddPallets={onAddPallets}
           onReorderPallets={onReorderPallets}
           onProcessOutbound={onProcessOutbound}
           onRestoreOutbound={onRestoreOutbound}
